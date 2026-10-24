@@ -160,13 +160,13 @@ pub fn parser_list_item(block: &CompositionBlock) -> bool {
 fn kind_of(region: &str) -> &str {
     match region {
         "heading" | "caption" | "headnote" | "marginal_note" | "furniture" | "page_label"
-        | "contents" => region,
+        | "line_label" | "contents" => region,
         _ => "text",
     }
 }
 
 fn own(region: &str) -> bool {
-    matches!(region, "furniture" | "page_label")
+    matches!(region, "furniture" | "page_label" | "line_label")
 }
 
 
