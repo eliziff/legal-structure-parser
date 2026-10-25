@@ -152,6 +152,32 @@ pub struct Unit {
     pub depth: Option<usize>,
     #[serde(default)]
     pub starts_document: bool,
+    /// On a document's first unit, what the document is, as the document pass gave it.
+    #[serde(default)]
+    pub document_type: Option<String>,
+}
+
+/// The documents whose numbered body units are provisions.
+const INSTRUMENTS: [&str; 2] = ["contract", "legislation"];
+
+/// Each unit's region as scored: the region of its first typed line, except that in an authored
+/// or legislation is a provision, and nothing else is. The page pass is never asked which body
+/// units are provisions; it follows from the document's type and the unit's number, which two
+/// tagger's decoded one) keeps its regions as given.
+pub fn regions(prediction: &Prediction) -> Vec<&str> {
+    let typed = prediction.units.iter().any(|u| u.document_type.is_some());
+    let mut instrument = false;
+    prediction.units.iter().map(|unit| {
+        if let Some(kind) = &unit.document_type {
+            instrument = INSTRUMENTS.contains(&kind.as_str());
+        }
+        let region = prediction.typed[unit.lines[0]].region.as_str();
+        if !typed || !matches!(region, "text" | "list_item" | "provision") {
+            return region;
+        }
+        let numbered = unit.lines.iter().any(|&n| !prediction.typed[n].markers.is_empty());
+        if instrument && numbered { "provision" } else if region == "provision" { "text" } else { region }
+    }).collect()
 }
 
 #[derive(Deserialize)]

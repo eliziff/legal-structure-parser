@@ -688,7 +688,7 @@ pub fn decode(candidate: &State, pieces: &[Piece], labels: &[Label], source_sha2
             (2, Some(u), _) if near(u) => u,
             (0 | 2, _, Some(u)) if unit_region[u] == label.region && near(u) => u,
             _ => {
-                units.push(Unit { lines: Vec::new(), parent: None, level: None, depth: None, starts_document: label.document });
+                units.push(Unit { lines: Vec::new(), parent: None, level: None, depth: None, starts_document: label.document, document_type: None });
                 unit_region.push(label.region);
                 unit_page.push(page);
                 head.push(k);
