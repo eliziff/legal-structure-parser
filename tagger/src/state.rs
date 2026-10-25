@@ -228,6 +228,7 @@ fn own(region: &str) -> bool {
 }
 
 
+
 /// A parser structure in the scorer's frame, through the same composition the apps read.
 pub fn parsed(structure: &DocumentStructure) -> Result<State, String> {
     if structure.offset_unit != "utf16" {
