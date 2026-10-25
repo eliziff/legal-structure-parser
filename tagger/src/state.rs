@@ -161,11 +161,18 @@ pub struct Unit {
 const INSTRUMENTS: [&str; 2] = ["contract", "legislation"];
 
 /// Each unit's region as scored: the region of its first typed line, except that in an authored
-/// or legislation is a provision, and nothing else is. The page pass is never asked which body
-/// units are provisions; it follows from the document's type and the unit's number, which two
+/// a document typed contract or legislation is a provision. The page pass is never asked which
+/// body units are provisions; it follows from the document's type and the unit's number, which
+/// two authorings agree on far more often than on that call. A provision the page pass read in
 /// tagger's decoded one) keeps its regions as given.
 pub fn regions(prediction: &Prediction) -> Vec<&str> {
     let typed = prediction.units.iter().any(|u| u.document_type.is_some());
+    let texts: HashMap<&str, Vec<char>> = prediction.lines.iter()
+        .map(|l| (l.id.as_str(), l.corrected.as_deref().unwrap_or(&l.text).chars().collect()))
+        .collect();
+    let printed = |span: &SourceSpan| texts.get(span.line_id.as_str())
+        .and_then(|t| t.get(span.start..span.end.min(t.len())))
+        .is_some_and(|marker| marker.iter().any(|c| c.is_alphanumeric()));
     let mut instrument = false;
     prediction.units.iter().map(|unit| {
         if let Some(kind) = &unit.document_type {
@@ -175,8 +182,13 @@ pub fn regions(prediction: &Prediction) -> Vec<&str> {
         if !typed || !matches!(region, "text" | "list_item" | "provision") {
             return region;
         }
-        let numbered = unit.lines.iter().any(|&n| !prediction.typed[n].markers.is_empty());
-        if instrument && numbered { "provision" } else if region == "provision" { "text" } else { region }
+        let numbered = unit.lines.iter().any(|&n| prediction.typed[n].markers.iter().flatten().any(printed));
+        match (instrument, numbered, region) {
+            (true, true, _) => "provision",
+            (true, false, "provision") => "text",
+            (false, _, "provision") => "quote",
+            _ => region,
+        }
     }).collect()
 }
 
