@@ -14,7 +14,6 @@ pub struct Line {
     pub page: usize,
     pub text: Vec<char>,
     pub spatial: (usize, f64, f64),
-    pub page_band: Option<f64>,
 }
 
 pub struct State {
@@ -124,6 +123,12 @@ pub struct Typed {
     pub references: Vec<Reference>,
     #[serde(default)]
     pub cells: Option<Vec<Vec<SourceSpan>>>,
+    /// A transcript line number printed on the line it numbers, which the extraction read into it.
+    #[serde(default)]
+    pub line_number: Vec<SourceSpan>,
+    /// The label that opens a speaker's turn on this line ("Q.", "MR. SMITH:").
+    #[serde(default)]
+    pub speaker: Vec<SourceSpan>,
 }
 
 #[derive(Deserialize)]
@@ -135,9 +140,16 @@ pub struct Reference {
 #[derive(Deserialize)]
 pub struct Unit {
     pub lines: Vec<usize>,
+    /// and the scorer reads none.
+    #[serde(default)]
     pub parent: Option<usize>,
+    /// A heading's level, as the model gave it: 1 the outermost in its document.
     #[serde(default)]
     pub level: Option<usize>,
+    /// A body unit's depth, as the model gave it: 1 directly under the headings, 2 inside a unit
+    /// of depth 1; a unit sits inside the nearest unit before it of a smaller depth.
+    #[serde(default)]
+    pub depth: Option<usize>,
     #[serde(default)]
     pub starts_document: bool,
 }
@@ -170,18 +182,8 @@ fn own(region: &str) -> bool {
 }
 
 
-/// One page of the parser's extraction, as the export carries it: its size and its lines' boxes.
-pub struct ExtractionPage {
-    pub width: f64,
-    pub height: f64,
-    pub lines: Vec<(String, [f64; 4])>,
-}
-
 /// A parser structure in the scorer's frame, through the same composition the apps read.
-pub fn parsed(
-    structure: &DocumentStructure,
-    extraction: &[ExtractionPage],
-) -> Result<State, String> {
+pub fn parsed(structure: &DocumentStructure) -> Result<State, String> {
     if structure.offset_unit != "utf16" {
         return Err("Expected the native UTF-16 structure contract".into());
     }
@@ -234,23 +236,6 @@ pub fn parsed(
             }
         }
     }
-    let mut boxes: HashMap<&str, ([f64; 4], f64)> = HashMap::new();
-    for page in extraction {
-        for (id, bbox) in &page.lines {
-            boxes.insert(
-                id.as_str(),
-                (
-                    [
-                        1000.0 * bbox[0] / page.width,
-                        1000.0 * bbox[1] / page.height,
-                        1000.0 * bbox[2] / page.width,
-                        1000.0 * bbox[3] / page.height,
-                    ],
-                    (bbox[1] + bbox[3]) / 2.0 / page.height,
-                ),
-            );
-        }
-    }
     if sources
         .iter()
         .map(|s| s.0.as_str())
@@ -263,19 +248,13 @@ pub fn parsed(
     let mut lines = Vec::new();
     let mut composition = Vec::new();
     for (k, (id, text, page, start, end)) in sources.iter().enumerate() {
-        // A line the extraction does not place has no box and no band.
-        let (bbox, band) = boxes
-            .get(id.as_str())
-            .map_or(([0.0; 4], None), |(bbox, band)| (*bbox, Some(*band)));
         // The parser's reading order is its text order, so the alignment's page-local diff follows it,
         // columns of a two-column page.
-        let _ = bbox;
         lines.push(Line {
             id: id.clone(),
             page: *page,
             text: text.chars().collect(),
             spatial: (*page, k as f64, 0.0),
-            page_band: band,
         });
         composition.push(CompositionLine {
             id: id.clone(),
@@ -305,36 +284,6 @@ pub fn parsed(
     for group in &mut groups {
         if let Some(region) = group.attributes.get("native_id").and_then(Value::as_str).and_then(|id| tagged.get(id)) {
             group.attributes.insert("region".into(), json!(region));
-        }
-    }
-    // The structure leaves running heads, folios and print margins out of every node, and names
-    // each page's folio line; such a line in the page's outer bands is furniture.
-    let folios: HashSet<&str> = structure
-        .nodes
-        .iter()
-        .filter(|n| n.kind == legal_structure_model::NodeKind::Page)
-        .filter_map(|n| n.anchor.as_deref())
-        .collect();
-    for group in &mut groups {
-        if !matches!(group.kind.as_str(), "prose" | "text")
-            || group.attributes.contains_key("native_id")
-        {
-            continue;
-        }
-        if group.line_ids.iter().any(|id| folios.contains(id.as_str())) {
-            group.kind = "page_label".into();
-        } else if !group.line_ids.is_empty() {
-            let bands: Option<Vec<f64>> = group
-                .line_ids
-                .iter()
-                .map(|id| lines[index[id]].page_band)
-                .collect();
-            if let Some(bands) = bands {
-                let middle = bands.iter().sum::<f64>() / bands.len() as f64;
-                if !(0.15..=0.85).contains(&middle) {
-                    group.kind = "furniture".into();
-                }
-            }
         }
     }
     // A PDF parser's constituents are sections under the package's own document.
