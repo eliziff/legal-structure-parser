@@ -162,6 +162,7 @@ pub struct NotePair {
 }
 
 /// A numbered unit of the parser's is a list item when the parser located it as one; numbered
+/// paragraphs, sections and clauses are not, however the number is written.
 pub fn parser_list_item(block: &CompositionBlock) -> bool {
     block.attributes.get("locator_kind").and_then(Value::as_str) == Some("list_item")
 }
