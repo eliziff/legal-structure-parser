@@ -3,7 +3,8 @@
 //! stream, or resumes an earlier unit (pointed at); the unit a unit falls under (pointed at); and
 use crate::alignment::Alignment;
 use crate::state::{block_id, Prediction, State};
-use legal_structure::{LayoutAnalysis, SourceSpan};
+use legal_structure::{LayoutAnalysis};
+use legal_structure_features::{SourceSpan};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -211,7 +212,7 @@ pub fn labels(state: &State, region: &dyn Fn(&Piece) -> usize) -> Result<(Vec<Pi
     let mut annotations = state.annotations.clone();
     if !annotations.iter().any(|a| a.kind == "document") && !state.reading_order.is_empty() {
         let first = &state.lines[state.reading_order[0]];
-        annotations.push(legal_structure::CompositionAnnotation {
+        annotations.push(legal_structure_features::CompositionAnnotation {
             id: "source".into(), kind: "document".into(), line_ids: vec![first.id.clone()],
             spans: vec![SourceSpan { line_id: first.id.clone(), start: 0, end: first.text.len() }],
             attributes: serde_json::json!({"parent": null}).as_object().unwrap().clone(),
