@@ -376,10 +376,11 @@ fn article_commentary(article: &Article) -> (Vec<Comment>, u64) {
 /// An article's citation as McGill writes it, where the store has none.
 fn article_citation(authors: Option<&str>, title: Option<&str>, year: Option<&str>, journal: Option<&str>) -> Option<String> {
     if title.is_none() && journal.is_none() { return None; }
-    legal_citations::api::call_value("formatArticle", serde_json::json!({
-        "authors": authors.unwrap_or_default().split(';').map(str::trim).filter(|author| !author.is_empty()).collect::<Vec<_>>(),
-        "title": title.unwrap_or_default(), "year": year, "journal": journal,
-    })).ok().and_then(|value| value.as_str().map(str::to_owned))
+    Some(legal_citations::format::article(&legal_citations::format::Article {
+        authors: authors.unwrap_or_default().split(';').map(str::trim).filter(|author| !author.is_empty()).map(str::to_owned).collect(),
+        title: title.unwrap_or_default().to_owned(), year: year.map(str::to_owned), journal: journal.map(str::to_owned),
+        volume: None, issue: None, first_page: None, document: None,
+    }))
 }
 
 fn build_commentary(graph: &Connection, options: &GraphOptions, summary: &mut GraphSummary) -> GraphResult<()> {
@@ -528,11 +529,7 @@ pub fn court_level(code: &str) -> Option<u8> {
     let surface = code.trim().to_uppercase();
     if surface.is_empty() { return None; }
     if let Some(level) = LEVELS.lock().unwrap().get(&surface) { return *level; }
-    let level = legal_citations::api::call_value("registry", serde_json::json!({ "table": "courts", "surface": surface }))
-        .ok().and_then(|courts| match courts[0]["hierarchy"].as_str()? {
-            "apex" => Some(5), "appellate" => Some(4), "superior_trial" => Some(3), "inferior_trial" => Some(2),
-            "tribunal" => Some(1), _ => None,
-        });
+    let level = legal_citations::registry::registry().courts_by_surface(&surface).first().map(|court| court.level.rank());
     LEVELS.lock().unwrap().insert(surface, level);
     level
 }
