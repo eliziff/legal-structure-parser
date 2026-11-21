@@ -6,7 +6,6 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}]+").unwrap());
@@ -42,33 +41,24 @@ fn quoted(words: &[String]) -> Vec<String> {
     words.iter().map(|word| format!("\"{word}\"")).collect()
 }
 
-/// How JavaScript writes a number.
-fn number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e21 { format!("{}", value as i64) } else { format!("{value}") }
-}
-
 /// The searches to run for the articles a citation quotes the titles of.
 pub fn journal_title_searches(citation: &str) -> Vec<JournalTitleSearch> {
-    let call = |method: &str, request: Value| legal_citations::api::call_value(method, request).unwrap_or(Value::Null);
-    let extracted = call("extract", json!({ "text": citation, "offsetUnit": "utf16" }));
-    let cited = extracted["citations"].as_array().map(|citations| citations.iter()
-        .filter(|citation| citation["authority"] == "journal"
-            && citation["fields"]["yearNumber"].as_f64().is_some_and(|year| year != 0.0))
-        .collect::<Vec<_>>()).unwrap_or_default();
+    let extracted = legal_citations::extract(citation, &legal_citations::Options::default());
+    let cited = extracted.iter().filter(|citation| citation.authority == legal_citations::Authority::Journal
+        && citation.fields.year_number.is_some_and(|year| year != 0)).collect::<Vec<_>>();
     let mut years = Vec::new();
     for citation in &cited {
-        let year = citation["fields"]["yearNumber"].as_f64().unwrap_or(0.0);
-        for offset in [-1.0, 0.0, 1.0] {
-            let value = number(year + offset);
+        let year = citation.fields.year_number.unwrap_or(0);
+        for offset in [-1, 0, 1] {
+            let value = (year + offset).to_string();
             if !years.contains(&value) { years.push(value); }
         }
     }
     let years = quoted(&years);
-    let field = |citation: &Value, name: &str| citation["fields"][name].as_str().unwrap_or("").to_owned();
-    let published = cited.iter().flat_map(|citation| query_tokens(&format!("{} {} {}", field(citation, "reporter"),
-        field(citation, "volume"), field(citation, "page")))).collect::<Vec<_>>();
-    let titles = call("quotedTitles", json!({ "text": citation }));
-    titles.as_array().into_iter().flatten().filter_map(Value::as_str).filter_map(|title| {
+    let field = |value: &Option<String>| value.clone().unwrap_or_default();
+    let published = cited.iter().flat_map(|citation| query_tokens(&format!("{} {} {}", field(&citation.fields.reporter),
+        field(&citation.fields.volume), field(&citation.fields.page)))).collect::<Vec<_>>();
+    legal_citations::source::quoted_titles(citation).iter().filter_map(|title| {
         let words = quoted(&query_tokens(title));
         if words.is_empty() { return None; }
         let query = if years.is_empty() { words.join(" AND ") } else {
