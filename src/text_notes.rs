@@ -7,7 +7,7 @@
 use crate::note_pairing::{label_token, pair_footnotes};
 use crate::{utf16_len, NodeKind, ScalarRange, ScalarText, StructureNode};
 use legal_structure_model::NotePairing;
-use legal_citations::cues;
+use legal_citations_model::engine::cues;
 use legal_structure_model::layout::{LineZone, NoteLine, NoteMode, NotePage};
 use std::collections::HashSet;
 
@@ -161,7 +161,7 @@ pub struct NumberedFootnotes {
 impl NumberedFootnotes {
     /// The notes' bodies in `text` one after another, a blank line between, and each note's place there as the
     /// citation engine reads notes: its number and its numbering's restart. A note without a body reads as its label.
-    pub fn note_text(&self, text: &str) -> (String, Vec<legal_citations::NoteRange>) {
+    pub fn note_text(&self, text: &str) -> (String, Vec<legal_citations_model::NoteRange>) {
         let coordinates = ScalarText::new(text);
         let mut notes = String::new();
         let ranges = self.notes.iter().map(|note| {
@@ -172,7 +172,7 @@ impl NumberedFootnotes {
             let label = note.label.as_deref().unwrap_or("");
             let body = note.ranges.iter().filter_map(|range| coordinates.slice_utf16(range.start..range.end)).collect::<Vec<_>>().join(" ");
             notes.push_str(if body.trim().is_empty() { label } else { body.trim() });
-            legal_citations::NoteRange { number: label.parse().unwrap_or(0), start, end: notes.len(), sequence: note.series.parse().unwrap_or(0), anchor: None }
+            legal_citations_model::NoteRange { number: label.parse().unwrap_or(0), start, end: notes.len(), sequence: note.series.parse().unwrap_or(0), anchor: None }
         }).collect();
         (notes, ranges)
     }

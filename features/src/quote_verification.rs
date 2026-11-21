@@ -364,7 +364,7 @@ pub struct CitedParagraphs {
 /// Offsets in UTF-16 units, as the text's quotations are marked.
 #[cfg(feature = "citator")]
 pub fn cited_paragraphs(text: &str) -> Result<Vec<CitedParagraphs>, String> {
-    use legal_structure::citations::{api, OffsetUnit, Options, PinpointKind};
+    use legal_citations::{api, OffsetUnit, Options, PinpointKind};
     let request = api::ExtractRequest { text: text.to_owned(), markup_text: None,
         options: Options { resolve: false, ..Options::default() }, offset_unit: OffsetUnit::Utf16 };
     let quoted = marked_quotes(text);
@@ -375,7 +375,7 @@ pub fn cited_paragraphs(text: &str) -> Result<Vec<CitedParagraphs>, String> {
                 .map(|pinpoint| pinpoint.last.as_ref().map_or_else(|| pinpoint.first.clone(), |last| format!("{}–{last}", pinpoint.first)))
                 .collect::<Vec<_>>();
             (!written.is_empty()).then(|| CitedParagraphs {
-                key: citation.key.unwrap_or_else(|| legal_structure::citation_lookup_key(&citation.span.text)),
+                key: citation.key.unwrap_or_else(|| crate::citation_lookup_key(&citation.span.text)),
                 paragraphs: legal_structure::expand_labels(&written, "paragraph", 59).into_iter().zip(&written)
                     .flat_map(|(numbers, written)| numbers.unwrap_or_else(|| vec![written.clone()])).collect(),
             })
@@ -392,7 +392,7 @@ fn flexible_spaces(value: &str) -> String {
     regex::escape(value).replace(' ', WHITESPACE_RUN.get_or_init(|| format!("{JS_WS}+")))
 }
 
-fn altered_quote_regex(expected: &str) -> Option<Regex> {
+fn altered_quote_pattern(expected: &str) -> Option<String> {
     static EDIT: OnceLock<Regex> = OnceLock::new();
     // Omissions are written as an ellipsis character, as three or four dots, or
     // as dots spaced apart; each form is one gap. Whitespace has already been
@@ -473,7 +473,42 @@ fn altered_quote_regex(expected: &str) -> Option<Regex> {
         return None;
     }
     pattern.push_str(r")(?:$|[^\p{L}\p{N}])");
-    Some(Regex::new(&pattern).expect("altered quote regex must compile"))
+    Some(pattern)
+}
+
+/// A quotation's altered pattern (`altered_quote_pattern`), searched for with each bracket's words as long as a line
+/// allows, each captured: that finds every passage the pattern finds and is quick to build (the pattern's bounded runs,
+/// 512 characters at most, are slow to build). Where each run it captured is in bounds, its match is the pattern's
+/// (it can start no later, and its runs are tried shortest first as the pattern's are); else the pattern decides.
+struct AlteredQuote {
+    loose: Regex,
+    pattern: String,
+    exact: OnceLock<Regex>,
+}
+
+impl AlteredQuote {
+    const RUN: &'static str = "[^\\r\\n]{1,512}?";
+
+    fn new(expected: &str) -> Option<Self> {
+        let pattern = altered_quote_pattern(expected)?;
+        let mut loose = String::new();
+        for (at, part) in pattern.split(Self::RUN).enumerate() {
+            if at > 0 { loose.push_str(&format!("(?P<run{at}>[^\\r\\n]+?)")); }
+            loose.push_str(part);
+        }
+        let loose = Regex::new(&loose).expect("altered quote regex must compile");
+        Some(Self { loose, pattern, exact: OnceLock::new() })
+    }
+
+    /// The bytes of the first passage `available` holds the quotation in, as the pattern finds it.
+    fn find(&self, available: &str) -> Option<usize> {
+        let found = self.loose.captures(available)?;
+        let bounded = self.loose.capture_names().flatten().filter(|name| name.starts_with("run"))
+            .all(|name| found.name(name).is_none_or(|run| run.as_str().chars().count() <= 512));
+        if bounded { return Some(found.get(0)?.len()); }
+        self.exact.get_or_init(|| Regex::new(&self.pattern).expect("altered quote regex must compile"))
+            .find(available).map(|found| found.len())
+    }
 }
 
 fn unmarked_text(text: &str, quotes: &[MarkedQuote], labels: &[&str]) -> String {
@@ -607,8 +642,22 @@ fn copied_run<'a>(unmarked: &str, sources: &'a [VisibleEvidenceText]) -> Option<
 pub(crate) struct QuoteSupport {
     core: String,
     fuzzy: bool,
-    altered: OnceLock<Option<Regex>>,
+    altered: OnceLock<Option<std::rc::Rc<AlteredQuote>>>,
     caseless: OnceLock<Box<QuoteSupport>>,
+}
+
+/// A quotation's altered pattern, built once a thread for every passage it is held in: a document's quotations are
+/// asked of each of its opinions.
+fn altered_quote(core: &str) -> Option<std::rc::Rc<AlteredQuote>> {
+    thread_local!(static BUILT: std::cell::RefCell<HashMap<String, Option<std::rc::Rc<AlteredQuote>>>> = Default::default());
+    BUILT.with(|built| {
+        let mut built = built.borrow_mut();
+        if let Some(found) = built.get(core) { return found.clone(); }
+        if built.len() >= 4_096 { built.clear(); }
+        let made = AlteredQuote::new(core).map(std::rc::Rc::new);
+        built.insert(core.to_owned(), made.clone());
+        made
+    })
 }
 
 /// How a passage holds a quotation: whether only with its letters' case
@@ -654,8 +703,7 @@ impl QuoteSupport {
         if !self.fuzzy || utf16_len(available) > MAX_FUZZY_SOURCE_CHARS {
             return None;
         }
-        let pattern = self.altered.get_or_init(|| altered_quote_regex(&self.core)).as_ref()?;
-        pattern.find(available).map(|found| found.len())
+        self.altered.get_or_init(|| altered_quote(&self.core)).as_ref()?.find(available)
     }
 }
 

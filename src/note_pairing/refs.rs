@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use legal_citations::cues::is_counter_noun as counter_noun;
+use legal_citations_model::engine::cues::is_counter_noun as counter_noun;
 use legal_structure_model::text::{is_note_symbol as is_symbol, MAX_SYMBOL_LABEL_LEN as MAX_SYMBOL_RUN};
 use regex::Regex;
 use super::{

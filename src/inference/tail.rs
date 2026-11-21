@@ -29,7 +29,7 @@ pub(super) fn lower_words(line: &str) -> usize {
 /// it ("… costs awards.”60", or on a line of its own, "… (Vernon Supp. 2002).\n 5"); or an editorial line ("[Emphasis added]"). The one reader
 /// of a sentence's end: the case readers ask it without the colon, the opinion's layout with it (a block introducing a
 /// list is finished as a block).
-pub(crate) fn ends_sentence(line: &str, colon: bool) -> bool {
+pub fn ends_sentence(line: &str, colon: bool) -> bool {
     const CLOSERS: [char; 7] = ['"', '\u{201d}', '\u{2019}', '\'', ')', ']', '\u{bb}'];
     let stop = |line: &str| line.ends_with(['.', ';', '?', '!', '\u{2026}']) || (colon && line.ends_with(':'));
     let ends = |line: &str| stop(line) || line.ends_with(CLOSERS);

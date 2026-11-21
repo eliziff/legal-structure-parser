@@ -7,6 +7,10 @@ use std::ops::Range;
 
 mod measures;
 mod stats;
+/// The enumerator grammar every reader of numbered text reads markers by.
+pub mod numbering;
+/// The parse's phase timings (LEGALPDF_PHASE_TIMING), kept by every stage that times itself.
+pub mod profile;
 pub use measures::*;
 pub use stats::*;
 

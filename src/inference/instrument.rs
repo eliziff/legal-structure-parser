@@ -7,7 +7,7 @@ use legal_structure_model::text::{utf16_len, ScalarText};
 use crate::ENGINE_ORIGIN;
 use super::{leading_ascii_space, lines, Line};
 use super::headings::heading_enumerator;
-use super::runs::BULLETS;
+pub(crate) use legal_structure_model::layout::numbering::{counts, inserted_letter_token, Count, BULLETS};
 use super::sections::{compare_labels, statute_spine_from_lines};
 
 /// An open level of a provision's enumerators: its family, the value last read in it, and the label and id of the
@@ -60,15 +60,6 @@ pub(super) struct StructureState {
     stack: Vec<EnumFrame>,
 }
 
-pub(crate) fn inserted_letter_token(token: &str) -> Option<(&str, &str)> {
-    let (letter, suffix) = token.split_once('.')?;
-    (letter.len() == 1
-        && letter.as_bytes()[0].is_ascii_alphabetic()
-        && !suffix.is_empty()
-        && suffix.bytes().all(|byte| byte.is_ascii_digit()))
-    .then_some((letter, suffix))
-}
-
 pub(crate) fn enum_increment(family: u8, prior: &str, value: &str) -> bool {
     if let (Ok(prior), Ok(value)) = (prior.parse::<u32>(), value.parse::<u32>()) {
         return prior.checked_add(1) == Some(value);
@@ -87,44 +78,6 @@ pub(crate) fn enum_increment(family: u8, prior: &str, value: &str) -> bool {
     let (before, after) = (base(prior), base(value));
     (before == after && compare_child_values(value, prior).is_gt())
         || before.checked_add(1) == Some(after)
-}
-
-/// How an enumerator counts: in digits ("12"), in dotted digits by their parts ("2.3" counts 3 in its second part), in
-/// letters ("b", or a letter doubled past "z": "aa" is 27), or in roman numerals ("iv"), each of either case.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Count {
-    Decimal,
-    Dotted(usize),
-    Letter { upper: bool },
-    Roman { upper: bool },
-}
-
-/// The counts an enumerator's token (its brackets and stop off) reads as, each with its value: the one enumerator
-/// grammar every reader of "(a)", "iv)", "12." and "2.3" reads. A token of letters may read both as letters and as a
-/// numeral ("i", "v", "C", "ii", "xx"), its letters' reading first; which a reader takes, and how far it counts a
-/// numeral, is that reader's. A numeral's case is any capital's in it ("Iv" is IV).
-pub(crate) fn counts(token: &str) -> Vec<(Count, u32)> {
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    if digits(token) {
-        return token.parse().map(|value| vec![(Count::Decimal, value)]).unwrap_or_default();
-    }
-    let parts = token.split('.').collect::<Vec<_>>();
-    if parts.len() > 1 && parts.iter().all(|part| digits(part)) {
-        return parts[parts.len() - 1].parse().map(|value| vec![(Count::Dotted(parts.len()), value)]).unwrap_or_default();
-    }
-    let upper = token.bytes().any(|byte| byte.is_ascii_uppercase());
-    let letter = match token.as_bytes() {
-        [one] if one.is_ascii_alphabetic() => Some(u32::from(one.to_ascii_lowercase() - b'a' + 1)),
-        [left, right] if left.is_ascii_alphabetic() && left.eq_ignore_ascii_case(right) => {
-            Some(26 + u32::from(left.to_ascii_lowercase() - b'a' + 1))
-        }
-        _ => None,
-    };
-    letter
-        .map(|value| (Count::Letter { upper }, value))
-        .into_iter()
-        .chain(roman_value(&token.to_ascii_lowercase()).map(|value| (Count::Roman { upper }, value)))
-        .collect()
 }
 
 pub(crate) fn enum_readings(token: &str) -> [Option<(u8, String)>; 2] {
@@ -364,6 +317,16 @@ pub(super) fn instrument_marker(value: &str, tail: bool, dot: bool) -> Option<(&
         InstrumentMarkerKind::Dot if dot => Some((token, at)),
         _ => None,
     })
+}
+
+/// A numbered subsection's marker set with space inside its brackets, as a scan's text layer spaces it ("(  1 )",
+/// "( 2)"): its number, and where its words open. None where the brackets hold no space (`instrument_marker` reads it).
+pub(super) fn spaced_marker(value: &str) -> Option<(&str, usize)> {
+    let found = cached_regex!(SPACED, r"^\(\s*(\d{1,3}(?:\.\d{1,3})?)\s*\)\s*").captures(value)?;
+    let whole = found.get(0).unwrap();
+    // (Words follow it: a folio printed "(8 )" alone on its line is no subsection.)
+    (whole.as_str().trim_end().len() > found[1].len() + 2 && whole.end() < value.trim_end().len())
+        .then(|| (found.get(1).unwrap().as_str(), whole.end()))
 }
 
 pub(super) fn instrument_space(character: char) -> bool {
@@ -864,23 +827,42 @@ pub(super) fn instrument_top(value: &str, direct: bool) -> Option<(&'static str,
         .map(|(label, at)| ("section", label, at, false))
 }
 
-/// The provisions an instrument's grammar reads, and whether the text has no statute's run of sections, its sections
-/// read from their numbers alone.
+/// The provisions an instrument's grammar reads, whether its sections are read from their numbers alone, and whether they
+/// are read by its count (`counted_spine`). Read from their numbers alone: the text
+/// has no statute's run of sections, or (`instrument`: a PDF its reader knows for an instrument) its numbers alone read
+/// more than twice the sections that run does. A few stray marks of an old Act's "13. Section sixty-five ..." are no
+/// spine of its hundred sections; a judgment's numbered paragraphs around the sections it quotes are no instrument's.
 pub(crate) fn detect_instrument_grammar(
     text: &ScalarText<'_>,
     provider_refinements: bool,
-) -> (Vec<StructureNode>, bool) {
+    instrument: bool,
+) -> (Vec<StructureNode>, bool, bool) {
     let mut lines = lines(text).collect::<Vec<_>>();
-    let mut spine = statute_spine_from_lines(text, false, &lines, provider_refinements)
-        .into_iter()
-        .peekable();
-    let direct = spine.peek().is_none();
+    // TEMP levers (remove before landing): a reading is on only where LEGALPDF_LEVERS names it, so one build reads both
+    // ways; unset, the spine stands as it did. "count-spine": an instrument's sections are read by its count
+    // (`counted_spine`), in place of the statute's run of one family and of the sparse-spine switch.
+    let lever = |name: &str| legal_structure_model::lever(name);
+    let rules = super::sections::CountRules { second: lever("count-2"), gaps: lever("count-gaps"), related: lever("count-related"), loose: lever("count-gaps-2"), wide: lever("count-gaps-10"), one_gap: lever("count-gap-one") };
+    let counted = if instrument && lever("count-spine") { super::sections::counted_spine(text, &lines, rules) } else { Vec::new() };
+    let by_count = !counted.is_empty();
+    // "count-roots": a count's section stands at the top of its own ladder, under no Part's, Division's or Schedule's
+    // heading (the headings are the outline's). "sub-forms": more of the ways a subsection's marker is set and misread.
+    let (roots, sub_forms) = (by_count && lever("count-roots"), by_count && lever("sub-forms"));
+    let spine = if by_count { counted } else { statute_spine_from_lines(text, false, &lines, provider_refinements) };
+    let sparse_spine = instrument && lever("sparse-spine");
+    let direct = !by_count
+        && (spine.is_empty()
+            || sparse_spine && spine.len() * 2 < lines.iter().filter(|line| direct_section(line.text).is_some()).count());
+    let mut spine = spine.into_iter().filter(|_| !direct).collect::<Vec<_>>().into_iter().peekable();
     let (dialects, dialect_markers) = admitted_dialects(text, &mut lines);
     let mut dialect_markers = dialect_markers.into_iter().peekable();
     let mut state = StructureState::default();
     // Whether the open section opened with a numbered subsection; one that did not has none
     // of its own (see enumerated_children).
     let mut numbered = false;
+    // The whole number of the open section's last numbered subsection (TEMP lever "sub-forms").
+    let mut last_sub = None::<u32>;
+    let whole = |token: &str| token[..token.bytes().take_while(u8::is_ascii_digit).count()].parse::<u32>().ok();
     for line in lines.iter().copied() {
         let value = line.text;
         if value.is_empty() {
@@ -888,6 +870,8 @@ pub(crate) fn detect_instrument_grammar(
         }
         let dialect_marker = dialect_markers.next_if(|mark| mark.0 == line.byte_start);
         let start = line.start;
+        // (A count's mark no line opens on is passed over: it holds up none of the marks after it.)
+        while by_count && spine.next_if(|mark| mark.start < start).is_some() {}
         let selected = spine
             .next_if(|mark| mark.start == start)
             .map(|mark| ("section", mark.label.clone(), mark.content_start, false))
@@ -907,13 +891,15 @@ pub(crate) fn detect_instrument_grammar(
                         && value.strip_prefix(label.as_str()).is_some_and(repeated_subsection))
             });
         if let Some((kind, label, content_start, container)) = selected {
-            let depth = usize::from(!container && state.container.is_some());
-            let parent = (!container).then(|| state.container.clone()).flatten();
+            let nested = !container && state.container.is_some() && !roots;
+            let depth = usize::from(nested);
+            let parent = nested.then(|| state.container.clone()).flatten();
             let section = grammar_section(start, kind, label.clone(), parent, content_start, None);
             let id = section.id.clone();
             state.nodes.push((section, depth));
             state.stack.clear();
             numbered = false;
+            last_sub = None;
             if container {
                 state.container = Some(id);
                 state.section = None;
@@ -925,8 +911,17 @@ pub(crate) fn detect_instrument_grammar(
                 } else {
                     ""
                 };
-                if let Some((token, at)) = instrument_marker(inline, false, false) {
+                // (Under `sub_forms`, also a marker with space inside its brackets, "14(  1 )".)
+                let spaced = || sub_forms.then(|| spaced_marker(inline)).flatten();
+                if let Some((token, at)) = instrument_marker(inline, false, false).or_else(spaced) {
+                    // (A count's section opening on "(I)" or "(l)" straight after its number opens on its subsection (1),
+                    // as a scan's layer prints the figure.)
+                    // (TEMP lever "sub-i-one": "(i)" too, as recognition prints it after a garbled number, "3*|(i)".)
+                    let lower_i = token == "i"
+                        && legal_structure_model::lever("sub-i-one");
+                    let token = if sub_forms && (matches!(token, "I" | "l") || lower_i) { "1" } else { token };
                     numbered = token.starts_with(|c: char| c.is_ascii_digit());
+                    last_sub = whole(token).or(last_sub);
                     state.child(token, content_start, text.utf16_of_byte(content_byte + at));
                 }
             }
@@ -938,20 +933,54 @@ pub(crate) fn detect_instrument_grammar(
         let marker = match dialect_marker {
             Some((_, token, at, dialect)) if dialects[dialect] => Some((token, at)),
             Some(_) => None,
-            None if value.starts_with('(') => instrument_marker(value, false, false),
+            // (Under a count, a bracketed number that a comma, a stop or a closing bracket follows goes on with the sentence
+            // above, as does one that a lower-case word follows unless it counts on from the section's last numbered
+            // subsection: "(4), any mine or ...", "(2) shall be deemed ...", "(3)(a) or is dissatisfied ..." are a
+            // reference wrapped onto the line; "(1) residual waste ...", "(2) organic waste ..." under "in the following
+            // manner:" are the section's own.)
+            None if value.starts_with('(') => instrument_marker(value, false, false).or_else(|| sub_forms.then(|| spaced_marker(value)).flatten()).filter(|(token, _)| {
+                if !(sub_forms && token.starts_with(|c: char| c.is_ascii_digit())) {
+                    return true;
+                }
+                let Some(closed) = value.find(')') else { return true };
+                let mut rest = value[closed + 1..].trim_start();
+                while let Some(close) = rest.strip_prefix('(').and_then(|inner| inner.find(')')).filter(|close| *close <= 4) {
+                    rest = rest[close + 2..].trim_start();
+                }
+                let counts_on = whole(token).is_some_and(|number| match last_sub {
+                    Some(last) => number == last + 1 || number == last && token.contains('.'),
+                    None => number == 1,
+                });
+                !rest.starts_with(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')')) && (!rest.starts_with(char::is_lowercase) || counts_on)
+            }),
             // A subsection may repeat its section's number, as Manitoba prints "33(2) The ...".
             // A PDF's own lines also hold a parallel column's numbers; its candidate grammar
             // weighs those itself.
             None if !provider_refinements || !numbered => None,
             None => state.section.as_ref().and_then(|open| {
                 let number = (open.kind == "section").then_some(open.label.as_str())?;
+                // (A count's section sets a later subsection's number alone before its text too: "5(2)".)
+                let alone = |rest: &str| {
+                    by_count
+                        && rest.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')).is_some_and(|token| {
+                            (1..=6).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+                        })
+                };
+                if sub_forms {
+                    if let Some(at) = super::sections::repeated_number(value, number) {
+                        return instrument_marker(&value[at..], false, false)
+                            .or_else(|| spaced_marker(&value[at..]))
+                            .map(|(token, more)| (token, at + more));
+                    }
+                }
                 let rest = value
                     .strip_prefix(number)
-                    .filter(|rest| repeated_subsection(rest))?;
+                    .filter(|rest| repeated_subsection(rest) || alone(rest))?;
                 instrument_marker(rest, false, false).map(|(token, at)| (token, at + number.len()))
             }),
         };
         if let Some((token, at)) = marker {
+            last_sub = whole(token).or(last_sub);
             state.child(token, start, text.utf16_of_byte(line.byte_start + at));
         }
     }
@@ -969,9 +998,9 @@ pub(crate) fn detect_instrument_grammar(
     for index in open {
         state.nodes[index].0.range.end = text.utf16_len();
     }
-    (state.nodes.into_iter().map(|(node, _)| node).collect(), direct)
+    (state.nodes.into_iter().map(|(node, _)| node).collect(), direct, by_count)
 }
 
 pub(crate) fn detect_instrument(text: &ScalarText<'_>) -> Vec<StructureNode> {
-    detect_instrument_grammar(text, true).0
+    detect_instrument_grammar(text, true, false).0
 }

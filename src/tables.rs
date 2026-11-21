@@ -15,7 +15,7 @@ struct Cell<'a> {
     bytes: Vec<std::ops::Range<usize>>,
 }
 
-pub(crate) struct AuthoritativeTables<'a> {
+pub struct AuthoritativeTables<'a> {
     cells: Vec<Cell<'a>>,
 }
 

@@ -1,0 +1,37 @@
+[package]
+name = "legal-structure-stores"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The local stores and the providers they mirror: A2AJ's documents and store, the citator graph, the journals database, CourtListener"
+
+[features]
+# The TypeScript declarations of its types the engine serves (native/legal-structure-node's export-types).
+# citator-graph links the engine's data.
+data = ["dep:legal-citations-data"]
+binding-types = ["dep:ts-rs", "legal-structure-features/binding-types", "legal-structure-markup/binding-types"]
+
+[dependencies]
+legal-structure = { path = "..", default-features = false, features = ["canada", "canlii", "citator", "document-query", "journal", "structure-inference"] }
+legal-structure-features = { path = "../features", features = ["canada", "canlii", "citator", "document-query", "structure-inference"] }
+legal-structure-model = { path = "../model" }
+legal-structure-markup = { path = "../markup" }
+legal-citations = { workspace = true }
+regex = "1.11"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.11"
+unicode-normalization = "0.1"
+url = "2.5"
+ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
+# For citator-graph only (the `data` feature): the engine never links it through this crate.
+legal-citations-data = { workspace = true, optional = true }
+
+[[bin]]
+name = "citator-graph"
+path = "src/bin/citator_graph.rs"
+required-features = ["data"]
+
+[dev-dependencies]
+legal-citations-data.workspace = true

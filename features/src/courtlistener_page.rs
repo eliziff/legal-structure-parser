@@ -7,7 +7,9 @@
 //! finder reads it (LESSONS.md "Browser facts"): a block boundary at `<br>` and around everything the stylesheets lay out
 //! other than inline, hidden text dropped, generated content (`::before`, `::after`) never read.
 
+use regex::Regex;
 use scraper::{Html, Node as HtmlNode};
+use std::sync::OnceLock;
 
 /// One opinion of a case as CourtListener's bulk data holds it (opinions-2026-09-30.csv): each rendition, empty where
 /// the record has none.
@@ -17,9 +19,15 @@ pub struct CourtListenerOpinion {
     /// Its `type`, `010combined`, `020lead`, `040dissent`...
     pub kind: String,
     pub author_str: String,
-    /// Whether `author_id` names a judge: the page then prints the judge's full name, which bulk opinions do not hold.
-    pub has_author: bool,
+    /// The judge `author_id` names, by `Person.name_full` (people_db/models.py: first, middle and last names and the
+    /// suffix's display, joined by spaces), from bulk's people-db-people table; empty where `author_id` names none.
+    pub author: String,
+    /// Its `ordering_key`, where CourtListener gives it (its API does; the bulk dump has no such column): the page's
+    /// order of a case's opinions.
+    pub ordering_key: Option<i64>,
     pub extracted_by_ocr: bool,
+    /// Its `local_path`: the court's own file, a PDF where it ends ".pdf".
+    pub local_path: String,
     pub html_with_citations: String,
     pub xml_harvard: String,
     pub xml_scan: String,
@@ -52,6 +60,8 @@ pub struct CourtListenerCluster {
     pub summary: String,
     pub history: String,
     pub disposition: String,
+    /// Harvard's scan of the case, where it has one.
+    pub filepath_pdf_harvard: String,
     pub opinions: Vec<CourtListenerOpinion>,
 }
 
@@ -541,12 +551,19 @@ impl Printer {
 
     fn words(&mut self, value: &str, pre: bool) {
         if pre {
-            for (index, piece) in value.replace('\r', "").split('\n').enumerate() {
-                if index > 0 {
-                    self.end();
-                }
-                self.text.push_str(piece);
+            // Preformatted white space is the page's own: Chrome matches a directive's single space to a single space
+            // only, so a run of spaces or a tab (a court's line numbers, "11   cases where") parts words no term can
+            // span, as a line's end does (Chrome, 2026-11-21: "11 cases where" matches nothing, "cases where" does).
+            static RUN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let run = RUN.get_or_init(|| regex::Regex::new(r"\n| {2,}|\t").unwrap());
+            let value = value.replace('\r', "");
+            let mut last = 0;
+            for found in run.find_iter(&value) {
+                self.text.push_str(&value[last..found.start()]);
+                self.end();
+                last = found.end();
             }
+            self.text.push_str(&value[last..]);
             return;
         }
         let mut space = false;
@@ -696,39 +713,17 @@ fn opinion_tab(cluster: &CourtListenerCluster) -> String {
     let text_id = if source.contains('U') { "harvard-text" } else if source.contains('Z') { "columbia-text" }
         else if source.contains('L') { "lawbox-text" } else if source.contains('R') { "resource-org-text" } else { "default-text" };
     for (index, opinion) in printed_opinions(cluster).into_iter().enumerate() {
-        // The author's name: the judge's full name where `author` is set, which bulk opinions do not hold; their
-        // author_str stands in for it.
-        let by = if opinion.author_str.is_empty() { String::new() } else { format!("\n by {}\n", escaped(&opinion.author_str)) };
+        // The author's name (lines 419-422): the judge's full name where `author` is set, else author_str.
+        let author = if opinion.author.is_empty() { &opinion.author_str } else { &opinion.author };
+        let by = if author.is_empty() { String::new() } else { format!("\n by {}\n", escaped(author)) };
         title(&mut html, "h3", &format!("o{}", index + 1), &format!("\n{}\n{by}", type_display(&opinion.kind)));
         // The template opens this div and never closes it: each opinion stands inside the one before.
         html.push_str(&format!("\n<div data-template id=\"{text_id}\" class=\"v-offset-above-2\">\n\n<div data-template class=\"subopinion-content\">\n"));
-        let o = opinion;
-        let (class, body) = if !o.xml_harvard.is_empty() && !o.html_with_citations.is_empty() {
-            ("serif-text harvard", o.html_with_citations.clone())
-        } else if !o.xml_harvard.is_empty() {
-            ("serif-text harvard", o.xml_harvard.clone())
-        } else if !o.xml_scan.is_empty() && !o.html_with_citations.is_empty() {
-            ("serif-text harvard", o.html_with_citations.clone())
-        } else if !o.xml_scan.is_empty() {
-            ("serif-text harvard", o.xml_scan.clone())
-        } else if !o.html_with_citations.is_empty() {
-            if source == "C" {
-                // A court's PDF: scraped HTML keeps its own lines; text extracted from the PDF has each newline a <br>.
-                if !o.html.is_empty() { ("serif-text scraped-html", o.html_with_citations.clone()) }
-                else { ("plaintext", linebreaksbr(&o.html_with_citations)) }
-            } else {
-                ("serif-text", o.html_with_citations.clone())
-            }
-        } else if !o.html_columbia.is_empty() {
-            ("serif-text", o.html_columbia.clone())
-        } else if !o.html_lawbox.is_empty() {
-            ("serif-text", o.html_lawbox.clone())
-        } else if !o.html_anon_2020.is_empty() {
-            ("serif-text", o.html_anon_2020.clone())
-        } else if !o.html.is_empty() {
-            ("serif-text", o.html.clone())
-        } else {
-            ("", format!("<pre>{}</pre>", escaped(&o.plain_text)))
+        let (class, rendition) = printed_rendition(opinion, source);
+        let body = match (class, rendition) {
+            ("plaintext", _) => linebreaksbr(&opinion.html_with_citations),
+            (_, "plain_text.txt") => format!("<pre>{}</pre>", escaped(&opinion.plain_text)),
+            (_, name) => rendition_text(opinion, name).to_owned(),
         };
         if class.is_empty() {
             html.push_str(&body);
@@ -741,6 +736,47 @@ fn opinion_tab(cluster: &CourtListenerCluster) -> String {
     html
 }
 
+/// The rendition the template prints of an opinion (opinion_tabs_content.html lines 423-470), by its bulk file's name,
+/// with the class of the block it stands in: Harvard's (html_with_citations over xml_harvard, then over xml_scan), then
+/// html_with_citations, html_columbia, html_lawbox, html_anon_2020, html, else plain_text set in <pre>. A court's PDF
+/// (`source` C) with no scraped HTML prints html_with_citations with each newline a <br> (`plaintext`).
+fn printed_rendition(o: &CourtListenerOpinion, source: &str) -> (&'static str, &'static str) {
+    let has = |text: &str| !text.is_empty();
+    if has(&o.xml_harvard) || has(&o.xml_scan) {
+        let own = if has(&o.xml_harvard) { "xml_harvard.xml" } else { "xml_scan.xml" };
+        return ("serif-text harvard", if has(&o.html_with_citations) { "html_with_citations.html" } else { own });
+    }
+    if has(&o.html_with_citations) {
+        return match (source, has(&o.html)) {
+            ("C", true) => ("serif-text scraped-html", "html_with_citations.html"),
+            ("C", false) => ("plaintext", "html_with_citations.html"),
+            _ => ("serif-text", "html_with_citations.html"),
+        };
+    }
+    [(&o.html_columbia, "html_columbia.html"), (&o.html_lawbox, "html_lawbox.html"), (&o.html_anon_2020, "html_anon_2020.html"),
+        (&o.html, "html.html")].into_iter().find(|(text, _)| has(text)).map_or(("", "plain_text.txt"), |(_, name)| ("serif-text", name))
+}
+
+/// An opinion's rendition by its bulk file's name.
+fn rendition_text<'a>(o: &'a CourtListenerOpinion, name: &str) -> &'a str {
+    match name {
+        "html_with_citations.html" => &o.html_with_citations,
+        "xml_harvard.xml" => &o.xml_harvard,
+        "xml_scan.xml" => &o.xml_scan,
+        "html_columbia.html" => &o.html_columbia,
+        "html_lawbox.html" => &o.html_lawbox,
+        "html_anon_2020.html" => &o.html_anon_2020,
+        "html.html" => &o.html,
+        _ => &o.plain_text,
+    }
+}
+
+/// What the page prints of a case: each opinion it prints, by id in the page's order, and the bulk file of the
+/// rendition it prints, the one a quotation linked on the page must be found in.
+pub fn courtlistener_printed_renditions(cluster: &CourtListenerCluster) -> Vec<(u64, &'static str)> {
+    printed_opinions(cluster).into_iter().map(|opinion| (opinion.id, printed_rendition(opinion, &cluster.source).1)).collect()
+}
+
 /// The opinions the page prints, in its order: models.py `OpinionCluster.ordered_opinions` orders them by
 /// `ordering_key` and, of several, keeps those that have one; where any is a version of another (`main_version`) only
 /// the main ones. Bulk opinions hold neither field. What they amount to on the 893 stored pages of clusters with
@@ -748,10 +784,34 @@ fn opinion_tab(cluster: &CourtListenerCluster) -> String {
 /// combined records alone, one: the last by id with html_with_citations, the others older copies (43 of 43, their whole
 /// text on the page). That holds on 890 of the 893; the other 3 print an order their ids do not give.
 fn printed_opinions(cluster: &CourtListenerCluster) -> Vec<&CourtListenerOpinion> {
+    // models.py ordered_opinions, where the record gives ordering_key (CourtListener's API): of several opinions, those
+    // with a key, in its order.
+    let mut keyed = cluster.opinions.iter().filter(|opinion| opinion.ordering_key.is_some()).collect::<Vec<_>>();
+    if cluster.opinions.len() > 1 && !keyed.is_empty() {
+        keyed.sort_by_key(|opinion| opinion.ordering_key);
+        return keyed;
+    }
     let mut opinions = cluster.opinions.iter().collect::<Vec<_>>();
     opinions.sort_by_key(|opinion| opinion.id);
-    let separate = opinions.iter().copied().filter(|opinion| opinion.kind != "010combined").collect::<Vec<_>>();
+    let mut separate = opinions.iter().copied().filter(|opinion| opinion.kind != "010combined").collect::<Vec<_>>();
     if !separate.is_empty() {
+        // The order Harvard printed them in, where its markup says it: the opinion element's data-order, else its first
+        // block's id ("b831-12": page 831, block 12); else by id. On the stored pages it is the order served (3393819,
+        // 3619208, 4189572 differ from the ids'; 772 cases agree).
+        static ORDER: OnceLock<Regex> = OnceLock::new();
+        static BLOCK: OnceLock<Regex> = OnceLock::new();
+        let order = ORDER.get_or_init(|| Regex::new(r#"<opinion\b[^>]*\bdata-order="(\d+)""#).unwrap());
+        let block = BLOCK.get_or_init(|| Regex::new(r#"\bid="b(\d+)-(\d+)""#).unwrap());
+        fn harvard(opinion: &CourtListenerOpinion) -> &str {
+            if opinion.xml_harvard.is_empty() { &opinion.html_with_citations } else { &opinion.xml_harvard }
+        }
+        let data_order = |opinion: &CourtListenerOpinion| order.captures(harvard(opinion)).and_then(|found| found[1].parse::<u64>().ok());
+        let first_block = |opinion: &CourtListenerOpinion| block.captures(harvard(opinion)).and_then(|found| Some((found[1].parse::<u64>().ok()?, found[2].parse::<u64>().ok()?)));
+        if separate.iter().all(|opinion| data_order(opinion).is_some()) {
+            separate.sort_by_key(|opinion| data_order(opinion));
+        } else if separate.iter().all(|opinion| first_block(opinion).is_some()) {
+            separate.sort_by_key(|opinion| first_block(opinion));
+        }
         return separate;
     }
     let last = opinions.iter().copied().rfind(|opinion| !opinion.html_with_citations.is_empty()).or(opinions.first().copied());
@@ -801,6 +861,12 @@ fn page_head(cluster: &CourtListenerCluster) -> String {
         lines.push(date(&cluster.date_filed));
     }
     lines.extend(["Get Citation Alerts", "Toggle Dropdown"].map(str::to_owned));
+    // views.py get_downloads_context: a download button where Harvard's scan or an opinion's own PDF is held (its
+    // menu hidden until opened); then the note button, always (opinions.html, add_note_button.html).
+    if !cluster.filepath_pdf_harvard.is_empty() || cluster.opinions.iter().any(|opinion| opinion.local_path.ends_with(".pdf")) {
+        lines.push("Download PDF".into());
+    }
+    lines.push("Add Note".into());
     let name = [&cluster.case_name, &cluster.case_name_full, &cluster.case_name_short].into_iter().find(|name| !name.is_empty());
     if let Some(name) = name {
         lines.push(name.clone());
@@ -824,6 +890,33 @@ fn page_head(cluster: &CourtListenerCluster) -> String {
     // The tabs (includes/opinion_tabs.html), their counts left out.
     lines.extend(["Opinion", "Authorities", "Cited By", "Summaries", "Similar Cases", "PDF"].map(str::to_owned));
     lines.join("\n")
+}
+
+/// The page CourtListener publishes for `cluster` as a document a browser loads, from bulk data alone: the head's words
+/// one block each (`page_head`), the opinion tab as the template writes it, and the stylesheets and scripts
+/// opinions.html serves (the current ones, opinions.40aa151bab94.css and opinions.59889cac7fcf.js, which most stored
+/// pages load), so the browser runs the page's own script. Its text as a browser reads it is `print_page`'s.
+pub fn courtlistener_page_document(cluster: &CourtListenerCluster) -> String {
+    const STATIC: &str = "https://storage.courtlistener.com/static/";
+    let mut html = String::from("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    for sheet in ["css/opinions.40aa151bab94.css", "css/bootstrap/3.3.0/bootstrap.min.90ccf319d703.css", "css/override.a0b203d2588e.css"] {
+        html.push_str(&format!("<link rel=\"stylesheet\" href=\"{STATIC}{sheet}\" type=\"text/css\">\n"));
+    }
+    // opinions.html line 195: the body's class, which every rule of opinions.css is nested under; line 199: the column
+    // the opinion stands in.
+    html.push_str("</head>\n<body class=\"opinion-body\">\n");
+    for line in page_head(cluster).lines() {
+        html.push_str(&format!("<div>{}</div>\n", escaped(line)));
+    }
+    html.push_str("<div class=\"col-sm-9 main-document\">\n");
+    html.push_str(&opinion_tab(cluster));
+    html.push_str("\n</div>\n");
+    for script in ["js/jquery/jquery-3.4.1.min.220afd743d9e.js", "js/bootstrap.min.6c1ad0cd7c72.js", "js/base.62c43816335c.js",
+        "js/event-utils.043c4477c7c2.js", "js/opinions.59889cac7fcf.js"] {
+        html.push_str(&format!("\n<script type=\"text/javascript\" src=\"{STATIC}{script}\"></script>"));
+    }
+    html.push_str("\n</body>\n</html>\n");
+    html
 }
 
 /// The page CourtListener publishes for `cluster`, as the finder reads it.

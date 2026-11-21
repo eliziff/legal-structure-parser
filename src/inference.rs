@@ -19,8 +19,8 @@ mod paragraphs;
 pub(crate) use paragraphs::{excerpt_run, run_in_heading};
 mod tail;
 pub(crate) use tail::closing_line;
-#[cfg(all(feature = "courtlistener", feature = "native-markup"))]
-pub(crate) use tail::ends_sentence;
+pub use tail::ends_sentence;
+pub use headings::{enumerator_end, heading_enumerator, heading_title_case};
 mod headings;
 pub(crate) use headings::*;
 mod runs;

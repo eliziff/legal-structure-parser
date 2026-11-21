@@ -9,7 +9,13 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DAY: u64 = 24 * 60 * 60 * 1_000;
+/// The waits before a request that failed is made again. A page's runtime has one thread, and a wait here would hold up
+/// everything else it is asked (opening a document among them): there a failed request is made once more at once (a
+/// dropped request goes through; a host that refuses fails again), and then its host is held.
+#[cfg(not(target_arch = "wasm32"))]
 const RETRY_WAITS: [u64; 2] = [1_000, 4_000];
+#[cfg(target_arch = "wasm32")]
+const RETRY_WAITS: [u64; 1] = [0];
 const KEPT_BYTES: usize = 32_000_000;
 
 /// What a server answered: its status and body.
@@ -164,12 +170,13 @@ fn carry(url: &str, accept: &str, body: Option<&str>, authorization: Option<&str
     #[link(wasm_import_module = "authorities")]
     extern "C" {
         /// The host carries a JSON request ({url, accept, body, authorization}) and returns a frame its `authorities_alloc` made: a
-        /// little-endian u32 length, then the JSON reply ({status, body, retryAfter} or {failure}).
+        /// little-endian u32 length, then the JSON reply ({status, body, retryAfter}, {failure}, or {pending: true} where
+        /// the host answers when this call is made again).
         fn send(request: *const u8, length: usize) -> *mut u8;
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Sent { status: Option<u16>, body: Option<String>, retry_after: Option<String>, failure: Option<String> }
+    struct Sent { status: Option<u16>, body: Option<String>, retry_after: Option<String>, failure: Option<String>, #[serde(default)] pending: bool }
     let request = serde_json::json!({ "url": url, "accept": accept, "body": body, "contentType": body.map(content_type),
         "authorization": authorization }).to_string();
     let sent: Sent = unsafe {
@@ -179,6 +186,9 @@ fn carry(url: &str, accept: &str, body: Option<&str>, authorization: Option<&str
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(frame, length + 4)));
         parsed.map_err(|_| "unreachable")?
     };
+    if sent.pending {
+        return Err("pending");
+    }
     match (sent.status, sent.failure.as_deref()) {
         (Some(status), None) => Ok((status, sent.body.unwrap_or_default(), sent.retry_after)),
         (_, Some("timeout")) => Err("timeout"),
@@ -258,16 +268,39 @@ pub fn send(url: &str, accept: &str, body: Option<&str>, authorization: Option<&
                 Unavailable { transient: true, ..Unavailable::new("error", None) }
             }
             Ok(Ok((status, text, _))) => break Reply { status: *status, body: text.clone() },
+            // A page's host has only begun to carry the request, so that it holds up nothing else the page asks, and
+            // makes this call again once the answer is in: this call sent nothing, and its failure is its host's to drop.
+            Ok(Err("pending")) => {
+                if let Some(sent) = state().sent.get_mut(&host) { sent.pop(); }
+                return Err(Unavailable::new("unreachable", None));
+            }
             Ok(Err(reason)) => Unavailable::new(reason, None),
             Err(held) => held.clone(),
         };
-        let pause = state().held.get(&host).map_or(0.0, |(until, _)| until - now());
-        let Some(&wait) = RETRY_WAITS.get(attempt) else { return Err(failure) };
-        let wait = (wait as f64).max(pause);
-        if !failure.transient || wait > 60_000.0 {
-            return Err(failure);
+        // In a page this call runs on the runtime's only thread, and a wait here holds up everything else it is asked,
+        // opening a document among them: a held host is not waited on (the caller is told at once), and a host that
+        // failed and failed again is held for a minute, so the requests that follow are not each made to find it out.
+        #[cfg(target_arch = "wasm32")]
+        {
+            if state().held.get(&host).is_some_and(|(until, _)| *until > now()) || !failure.transient {
+                return Err(failure);
+            }
+            if RETRY_WAITS.get(attempt).is_none() {
+                state().held.insert(host.clone(), (now() + 60_000.0, false));
+                return Err(failure);
+            }
         }
-        std::thread::sleep(Duration::from_millis(wait as u64));
+        // A program waits its retries out on a thread of its own, through a host's pause of up to a minute.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pause = state().held.get(&host).map_or(0.0, |(until, _)| until - now());
+            let Some(&wait) = RETRY_WAITS.get(attempt) else { return Err(failure) };
+            let wait = (wait as f64).max(pause);
+            if !failure.transient || wait > 60_000.0 {
+                return Err(failure);
+            }
+            std::thread::sleep(Duration::from_millis(wait as u64));
+        }
         attempt += 1;
     };
     if let Some(file) = file {

@@ -14,7 +14,7 @@ use legal_citations::url::{
 use serde::{Deserialize, Serialize};
 use crate::courtlistener_page::{print_page, PrintedPage};
 use crate::quote_location::{QuoteBlockKind, QuoteLocation, QuoteSource};
-pub use crate::courtlistener_page::{CourtListenerAnchor, CourtListenerCluster, CourtListenerOpinion};
+pub use crate::courtlistener_page::{courtlistener_page_document, courtlistener_printed_renditions,CourtListenerAnchor, CourtListenerCluster, CourtListenerOpinion};
 
 /// A PDF of the source a reader may be sent to instead of its page.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -200,9 +200,15 @@ pub fn host_passage_link(query: &DocumentQuery, structure: &DocumentStructure, r
 
 /// The link opening a source at a quotation found in it: the page of the block holding the quoted words, at the
 /// block's anchor where the page has one for its label (CanLII's #par12 or #sec4), else its node's, painting the words
-/// found; an A2AJ text's where the engine routes the passage. None for a quotation in no block, or a source with no page.
+/// found; an A2AJ text's where the engine routes the passage; a CourtListener case's on the page CourtListener prints
+/// for it (`page`, its model from bulk data: courtlistener_quote_link). None for a quotation in no block, or a source
+/// with no page.
 pub fn quote_link(query: &DocumentQuery, structure: &DocumentStructure, canlii: Option<&str>, source: &LinkedSource,
-    found: &QuoteLocation, quote: &str) -> Option<String> {
+    page: Option<&CourtListenerPage>, found: &QuoteLocation, quote: &str) -> Option<String> {
+    if let Some(page) = page {
+        let url = source.url.as_deref().filter(|url| !url.is_empty())?;
+        return courtlistener_quote_link(page, url, found, quote).map(|link| link.target);
+    }
     let url = source.url.as_deref().filter(|url| !url.is_empty() && !found.text.is_empty())?;
     let label = found.labels.first().filter(|label| label.kind != QuoteBlockKind::PdfPage);
     let (kind, node) = match label.map(|label| label.kind) {
@@ -351,6 +357,10 @@ pub struct CourtListenerPage {
     /// The page's letters and digits, lowercase, marks left out; for each byte of them the byte of the text it came from.
     letters: String,
     source: Vec<u32>,
+    /// Where the text's words start and end (bytes, in order), as a browser's text-fragment matcher reads words (UAX #29):
+    /// an underscore joins them ("justice____"), and so does a stop between digits ("1833.12", a year and a note's call).
+    word_starts: Vec<usize>,
+    word_ends: Vec<usize>,
 }
 
 /// A word a reader's text glues to the star page before it ("*504light", "*427a" stays a page): the word alone.
@@ -361,23 +371,14 @@ fn unglued_star(word: &str) -> &str {
     if digits == 0 || tail.chars().count() <= 1 { word } else { tail }
 }
 
-fn percent_decoded(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = |byte: u8| (byte as char).to_digit(16);
-        if let (b'%', Some(&high), Some(&low)) = (bytes[at], bytes.get(at + 1), bytes.get(at + 2)) {
-            if let (Some(high), Some(low)) = (hex(high), hex(low)) {
-                out.push((high * 16 + low) as u8);
-                at += 3;
-                continue;
-            }
+/// A character's letters and digits as the page's words are matched: compatibility forms taken apart ("ﬀ" is "ff"),
+/// accents dropped, lowercased.
+fn letter_keys(character: char, mut push: impl FnMut(char)) {
+    unicode_normalization::char::decompose_compatible(character, |part| {
+        if part.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(part) {
+            part.to_lowercase().for_each(&mut push);
         }
-        out.push(bytes[at]);
-        at += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    });
 }
 
 fn star_page(word: &str) -> bool {
@@ -394,15 +395,58 @@ impl CourtListenerPage {
             while open.peek().is_some_and(|mark| mark.1 <= at) {
                 open.next();
             }
-            if open.peek().is_some_and(|mark| mark.0 <= at) || !character.is_alphanumeric() {
+            if open.peek().is_some_and(|mark| mark.0 <= at) {
                 continue;
             }
-            for lower in character.to_lowercase() {
+            letter_keys(character, |lower| {
                 letters.push(lower);
                 source.resize(letters.len(), at as u32);
+            });
+        }
+        let mut words = Vec::<(usize, usize)>::new();
+        for (at, segment) in unicode_segmentation::UnicodeSegmentation::split_word_bound_indices(text.as_str()) {
+            // A run of underscores is a word too, as ICU's word rule reads it ("____").
+            if segment.chars().any(|character| character.is_alphanumeric() || character == '_') {
+                words.push((at, at + segment.len()));
             }
         }
-        Self { page: TextFragmentPage::new(text), marks, anchors, article, letters, source }
+        // A mark printed inside a word leaves it one word ("evi*228dence"): the word ending where the mark starts and
+        // the one running on past where it ends (from inside it, "228dence", or right after it) are read as one.
+        let mut glued = vec![false; words.len()];
+        for &(start, end) in &marks {
+            let before = words.partition_point(|word| word.1 < start);
+            if words.get(before).is_some_and(|word| word.1 == start)
+                && words.get(before + 1).is_some_and(|word| word.0 >= start && word.0 <= end && word.1 > end) {
+                glued[before] = true;
+            }
+        }
+        let (mut word_starts, mut word_ends) = (Vec::new(), Vec::new());
+        for (index, &(start, end)) in words.iter().enumerate() {
+            if index == 0 || !glued[index - 1] {
+                word_starts.push(start);
+                word_ends.push(end);
+            } else if let Some(last) = word_ends.last_mut() {
+                *last = end;
+            }
+        }
+        Self { page: TextFragmentPage::new(text), marks, anchors, article, letters, source, word_starts, word_ends }
+    }
+
+    /// `start..end` widened to whole words, so a term starts and ends on a browser's word boundary: a word the span
+    /// begins or ends inside is taken whole ("in*922tent", "*1356It", "justice____", "752.4"), since a browser matches
+    /// across a page mark but never inside a word (Chrome, 2026-11-19). None where no word stands inside.
+    fn on_words(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let word = self.word_starts.partition_point(|&at| at <= start);
+        let first = match word.checked_sub(1) {
+            Some(index) if self.word_ends[index] > start => self.word_starts[index],
+            _ => *self.word_starts.get(word)?,
+        };
+        let word = self.word_ends.partition_point(|&at| at < end);
+        let last = match self.word_ends.get(word) {
+            Some(&word_end) if self.word_starts[word] < end => word_end,
+            _ => *self.word_ends.get(word.checked_sub(1)?)?,
+        };
+        (first < last).then_some((first, last))
     }
 
     /// The byte of the text where the opinion tab's article begins: above it the site's menu, sidebar and caption.
@@ -422,6 +466,31 @@ impl CourtListenerPage {
         &self.anchors
     }
 
+    /// Which of the places the page prints the words from byte `start` to `end` this is, and how many there are (read
+    /// past marks, as `locate` reads them): `(ordinal, occurrences)`.
+    pub fn occurrence(&self, start: usize, end: usize) -> (usize, usize) {
+        let (from, to) = (self.source.partition_point(|&at| (at as usize) < start), self.source.partition_point(|&at| (at as usize) < end));
+        let Some(key) = self.letters.get(from..to).filter(|key| !key.is_empty()) else { return (0, 0) };
+        let places = self.letters.match_indices(key).map(|(at, _)| at).collect::<Vec<_>>();
+        (places.partition_point(|&at| at < from), places.len())
+    }
+
+    /// The page's words from byte `start` to `end` without its marks (its page labels and note calls): the words a
+    /// reader reads there.
+    pub fn unmarked(&self, start: usize, end: usize) -> String {
+        let mut words = String::new();
+        let mut at = start;
+        for &(mark_start, mark_end) in self.marks.iter().skip(self.marks.partition_point(|mark| mark.1 <= start)) {
+            if mark_start >= end {
+                break;
+            }
+            words.push_str(&self.text()[at..mark_start.max(at)]);
+            at = at.max(mark_end);
+        }
+        words.push_str(&self.text()[at.min(end)..end]);
+        words
+    }
+
     /// Where `words` print, read past marks, line ends and word breaks: the bytes of the text from their first to their
     /// last, inside `within` where given.
     fn locate(&self, words: &str, within: Option<(usize, usize)>) -> Option<(usize, usize)> {
@@ -434,129 +503,178 @@ impl CourtListenerPage {
     }
 
     fn locate_words(&self, words: &str, within: Option<(usize, usize)>) -> Option<(usize, usize)> {
-        self.locate_after(words, within.map_or(0, |(start, _)| start), within.map(|(_, end)| end))
+        self.locate_after(words, within.map_or(0, |(start, _)| start), within.map(|(_, end)| end), false)
     }
 
-    /// Where `words` print first at or after byte `after` of the text, ending by byte `limit` where given.
-    fn locate_after(&self, words: &str, after: usize, limit: Option<usize>) -> Option<(usize, usize)> {
+    /// Where `words` print first (the `latest` time) at or after byte `after` of the text, ending by byte `limit` where
+    /// given.
+    fn locate_after(&self, words: &str, after: usize, limit: Option<usize>, latest: bool) -> Option<(usize, usize)> {
         // A reader's text may hold a star page ("stems *76 from"), left out of `letters` as a mark.
-        let wanted = words.split_whitespace().filter(|word| !star_page(word)).map(unglued_star).flat_map(str::chars)
-            .filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let mut wanted = String::new();
+        words.split_whitespace().filter(|word| !star_page(word)).map(unglued_star).flat_map(str::chars)
+            .for_each(|character| letter_keys(character, |lower| wanted.push(lower)));
         if wanted.is_empty() {
             return None;
         }
+        // Only the letters from `after` to `limit` are searched (a character's bytes share their source byte, so the
+        // bound falls between characters).
         let from = self.source.partition_point(|&at| (at as usize) < after);
-        let found = from + self.letters[from..].find(&wanted)?;
+        let to = limit.map_or(self.letters.len(), |limit| self.source.partition_point(|&at| (at as usize) < limit));
+        let letters = self.letters.get(from..to)?;
+        let found = from + if latest { letters.rfind(&wanted)? } else { letters.find(&wanted)? };
         let start = self.source[found] as usize;
         let last = self.source[found + wanted.len() - 1] as usize;
-        let end = last + self.text()[last..].chars().next().map_or(0, char::len_utf8);
-        limit.is_none_or(|limit| end <= limit).then_some((start, end))
+        Some((start, last + self.text()[last..].chars().next().map_or(0, char::len_utf8)))
     }
 
-    /// Where a quotation prints, as a reader may hold it: whole; else its pieces between elisions ("...", "* * *"), each
-    /// after the last; else from its first words to its last, where both print in order no further apart than the
-    /// quotation's own length allows (another printing of the same words: other line breaks, a corrected letter between).
-    fn printed_spans(&self, quote: &str, within: Option<(usize, usize)>) -> Vec<(usize, usize)> {
-        if let Some(span) = self.locate(quote, within).or_else(|| self.locate(quote, None)) {
-            return vec![span];
+    /// Where the page prints the case's words a located quotation quotes (the CourtListener text the locator matched
+    /// it to): its correction's fragment in the passage; else the quotation as corrected to the source's words (the
+    /// author's changes bracketed, omissions as ellipses) in the region the locator found it in, part by part.
+    pub fn quoted_words(&self, found: &QuoteLocation, quote: &str) -> Vec<(usize, usize)> {
+        let correction = &found.correction;
+        let quote = quote.to_owned();
+        let words = if !correction.fragment.is_empty() { &correction.fragment }
+            else if correction.corrected.is_empty() { &quote } else { &correction.corrected };
+        // Inside the case's text the locator found them in, where the page prints it so: the region around them, else
+        // the passage; else from the page of the reporter it found them on. The first copy of the words anywhere on the
+        // page may be another passage's (a syllabus, an earlier quotation of the same words); only failing all of
+        // these, anywhere.
+        let bound = [&correction.region, &found.text].into_iter().filter(|text| !text.is_empty())
+            .find_map(|text| self.locate(text, None)).or_else(|| self.found_page(found));
+        let spans = self.quoted_spans(bound, std::slice::from_ref(words));
+        if spans.is_empty() && bound.is_some() { self.quoted_spans(None, std::slice::from_ref(words)) } else { spans }
+    }
+
+    /// From the page of the reporter the locator found a quotation on, where this page prints its label once, to the
+    /// page's end: a quotation starts on its page and may run past any later label (another reporter's among them).
+    fn found_page(&self, found: &QuoteLocation) -> Option<(usize, usize)> {
+        let label = found.labels.iter().filter(|label| label.kind == QuoteBlockKind::Page)
+            .find_map(|label| self.anchors.iter().find(|anchor| anchor.kind == "page" && anchor.unique && anchor.id == label.label))?;
+        Some((label.at, self.text().len()))
+    }
+
+    /// Where the words of a passage print on the page (bytes of its text), inside `block` (bytes of the text) where
+    /// given: each a term's words, starting and ending on a browser's word boundary. The page
+    /// prints its marks among them (a star page, a note's call), which a reader's text does not hold. A quotation the
+    /// page does not print whole is its parts between its edits (an omission, a bracketed change: quote_verification's
+    /// marks) of three words or more (fewer stand anywhere): the longest where the passage holds it, the others
+    /// nearest it on their side, in order; a part the page does not print there is not its words.
+    fn quoted_spans(&self, block: Option<(usize, usize)>, quotes: &[String]) -> Vec<(usize, usize)> {
+        static EDIT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let edit = EDIT.get_or_init(|| regex::Regex::new(r"\[[^\]\r\n]*\]|…|\.{3,4}|\.(?: \.){2,3}|\*(?: ?\*){2}").unwrap());
+        let end = block.map_or(self.text().len(), |block| block.1);
+        let mut spans = Vec::new();
+        for quote in quotes {
+            // The whole quotation where the page prints it so; else its parts.
+            if let Some(span) = self.locate(quote, block).and_then(|(start, end)| self.on_words(start, end)) {
+                spans.push(span);
+                continue;
+            }
+            // Parts only inside the passage the page prints: a part alone is too short to be found anywhere else.
+            let Some((start, _)) = block else { continue };
+            let parts = edit.split(quote).filter(|part| part.split(|character: char| !character.is_alphanumeric())
+                .filter(|word| !word.is_empty()).count() >= 3).collect::<Vec<_>>();
+            let Some(longest) = (0..parts.len()).max_by_key(|&index| parts[index].len()) else { continue };
+            let found = |part: &str, after: usize, limit: usize, latest: bool| self.locate_after(part, after, Some(limit), latest)
+                .and_then(|(start, end)| self.on_words(start, end));
+            let Some(anchor) = found(parts[longest], start, end, false) else { continue };
+            let mut placed = vec![anchor];
+            let mut before = anchor.0;
+            for part in parts[..longest].iter().rev() {
+                if let Some(span) = found(part, start, before, true) {
+                    before = span.0;
+                    placed.insert(0, span);
+                }
+            }
+            let mut after = anchor.1;
+            for part in &parts[longest + 1..] {
+                if let Some(span) = found(part, after, end, false) {
+                    after = span.1;
+                    placed.push(span);
+                }
+            }
+            spans.extend(placed);
         }
-        static ELISION: OnceLock<Regex> = OnceLock::new();
-        let elision = ELISION.get_or_init(|| Regex::new(r"\.\s?\.\s?\.|…|\*\s\*\s\*").unwrap());
-        let pieces = elision.split(quote).map(str::trim).filter(|piece| piece.split_whitespace().count() >= 3).collect::<Vec<_>>();
-        if pieces.len() >= 2 {
-            let mut after = within.map_or(0, |(start, _)| start);
-            let spans = pieces.iter().map_while(|piece| {
-                let span = self.locate_after(piece, after, None)?;
-                after = span.1;
-                Some(span)
-            }).collect::<Vec<_>>();
-            if spans.len() == pieces.len() {
-                return spans;
+        spans.into_iter().flat_map(|span| self.without_underscores(span)).collect()
+    }
+
+    /// `span` in parts without its words that hold an underscore: the page prints an OCR'd rule or blank ("plea____",
+    /// "___ So.2d at ___") as letters a browser reads as one word with them (UAX #29 joins "_"), and a plan spells no
+    /// underscore (the shared planner reads `_` as markdown emphasis), so a term spanning one matches nothing (Chrome,
+    /// 2026-11-21: 13 links).
+    fn without_underscores(&self, (start, end): (usize, usize)) -> Vec<(usize, usize)> {
+        let text = self.text();
+        let first = self.word_starts.partition_point(|&at| at < start);
+        let last = self.word_ends.partition_point(|&at| at <= end);
+        let mut parts = Vec::new();
+        let mut open: Option<(usize, usize)> = None;
+        for word in first..last {
+            let (word_start, word_end) = (self.word_starts[word], self.word_ends[word]);
+            if text[word_start..word_end].contains('_') {
+                parts.extend(open.take());
+            } else {
+                open = Some(open.map_or((word_start, word_end), |(part_start, _)| (part_start, word_end)));
             }
         }
-        let words = quote.split_whitespace().filter(|word| !star_page(word)).collect::<Vec<_>>();
-        if words.len() < 12 {
-            return Vec::new();
-        }
-        let (head, tail) = (words[..6].join(" "), words[words.len() - 6..].join(" "));
-        let after = within.map_or(0, |(start, _)| start);
-        let Some(first) = self.locate_after(&head, after, None) else { return Vec::new() };
-        match self.locate_after(&tail, first.1, None) {
-            Some(last) if last.1 - first.0 <= quote.len() * 3 / 2 + 200 => vec![(first.0, last.1)],
-            _ => Vec::new(),
-        }
+        parts.extend(open);
+        parts
     }
 
-    /// Whether a text directive with no prefix finds its first term first inside one of `quotes` (each a slice of the
-    /// page's text), by letters and digits as a browser's search folds case and spacing.
-    fn starts_inside(&self, directive: &str, quotes: &[String]) -> bool {
-        let value = directive.strip_prefix("text=").unwrap_or(directive);
-        let mut terms = value.split(',');
-        let Some(first) = terms.next() else { return true };
-        if first.ends_with('-') {
-            return true;
-        }
-        let decoded = percent_decoded(first);
-        let Some(found) = self.locate_after(&decoded, 0, None) else { return true };
+    /// The page's own blocks (one a line) that hold `spans`, from the line of the first to the line of the last: the
+    /// block a plan reads around the words. A located passage may be a whole opinion, where the words stand more than once.
+    pub fn lines_around(&self, spans: &[(usize, usize)]) -> (usize, usize) {
         let text = self.text();
-        quotes.iter().filter_map(|quote| text.find(quote.as_str()).map(|at| (at, at + quote.len())))
-            .any(|(start, end)| start <= found.0 && found.0 < end)
-    }
-
-    /// The anchor of `kind` the page prints once, last at or before `words` of `block`: where a link to them lands.
-    pub fn anchor_before(&self, block: &str, words: &str, kind: &str) -> Option<&CourtListenerAnchor> {
-        let within = self.locate(block, None);
-        let (start, _) = self.locate(words, within).or_else(|| self.locate(words, None))?;
-        self.anchors.iter().filter(|anchor| anchor.kind == kind && anchor.at <= start).last().filter(|anchor| anchor.unique)
+        let (first, last) = (spans.iter().map(|span| span.0).min().unwrap_or(0), spans.iter().map(|span| span.1).max().unwrap_or(0));
+        (text[..first].rfind('\n').map_or(0, |at| at + 1), text[last..].find('\n').map_or(text.len(), |at| last + at))
     }
 }
 
-/// The passage's link on its CourtListener page at `url`, at `anchor` where given: the page's text is all a plan reads,
-/// from the case's bulk data, never from the page itself.
-pub fn courtlistener_link(page: &CourtListenerPage, url: &str, anchor: Option<&str>, block_text: &str, quotes: &[String])
-    -> Option<PassageLink> {
-    let base = source_url(url, anchor)?;
-    let text = page.text();
-    let block = page.locate(block_text, None);
-    // A star page inside the words splits them: a term that crosses it ("to *277 exercise") is matched by no page, so
-    // each side is a quotation of its own; so too a run of blanks ("action____").
-    let printed = quotes.iter().flat_map(|quote| page.printed_spans(quote, block)).flat_map(|(start, end)| {
-        let mut pieces = Vec::new();
-        let mut from = start;
-        // A mark inside a word ("stat*342ute", "*36to") leaves no word boundary beside it: the partial words go too.
-        let word = |c: char| c.is_alphanumeric();
-        for &(mark_start, mark_end) in page.marks.iter().filter(|(mark_start, mark_end)| start < *mark_start && *mark_end < end
-            && text[*mark_start..*mark_end].starts_with('*')) {
-            let mut left = mark_start;
-            if text[..mark_start].ends_with(word) {
-                left = text[from..mark_start].rfind(char::is_whitespace).map_or(from, |at| from + at);
-            }
-            pieces.push((from, left));
-            from = mark_end;
-            if text[mark_end..].starts_with(word) {
-                from = text[mark_end..end].find(char::is_whitespace).map_or(end, |at| mark_end + at);
-            }
-        }
-        pieces.push((from, end));
-        pieces.into_iter().flat_map(|(start, end)| text[start..end].split("__").map(|piece| piece.trim_matches(|c: char| c == '_' || c.is_whitespace()).to_owned())
-            .filter(|piece| piece.chars().any(char::is_alphanumeric)).collect::<Vec<_>>()).collect::<Vec<_>>()
-    }).collect::<Vec<_>>();
-    if printed.is_empty() {
+/// Which of a case's opinions a quotation is linked from, of the locator's findings in each (`order` the opinion's
+/// place on the page): a finding first, then an exact one (score 0.98 or more), then where the judge's pinpoint sends a
+/// reader (cited), the passage above it, anywhere in a passage, the document; then the higher score, then the earlier
+/// opinion. The product (engine quote_locate_document) and the dev check (courtlistener-fragments) choose by it.
+pub fn location_order(left: (usize, &QuoteLocation), right: (usize, &QuoteLocation)) -> std::cmp::Ordering {
+    let tier = |location: &str| match location {
+        "cited" => 0, "cited_parent" => 1, "uncited" => 2, "alternate" => 3, "uncited_document" => 4, "alternate_document" => 5, _ => 6,
+    };
+    (left.1.location == "unmatched").cmp(&(right.1.location == "unmatched"))
+        .then((right.1.score >= 0.98).cmp(&(left.1.score >= 0.98)))
+        .then(tier(&left.1.location).cmp(&tier(&right.1.location)))
+        .then(right.1.score.total_cmp(&left.1.score))
+        .then(left.0.cmp(&right.0))
+}
+
+/// The link opening a CourtListener case's page at a quotation of it: what `quote_link` gives a CourtListener source,
+/// and what the dev check measures. As Law Web's (`law_web_link`): the case's words the locator matched the quotation
+/// to, where the page prints them (`CourtListenerPage::quoted_words`, its star pages and note calls among them),
+/// planned over the page's lines that hold them (where the page model finds none, the locator's passage and words, as
+/// the planner aligns them itself); the page's anchor for the page the locator found them on, where the page prints it
+/// once, beside the fragment. A quotation the case does not hold gets no link; one the plan does not complete for, the
+/// page at its anchor.
+pub fn courtlistener_quote_link(page: &CourtListenerPage, url: &str, found: &QuoteLocation, quote: &str) -> Option<PassageLink> {
+    if found.location == "unmatched" || found.text.is_empty() {
+        return None;
+    }
+    let anchor = found.labels.iter().filter(|label| label.kind == QuoteBlockKind::Page)
+        .find_map(|label| page.anchors.iter().find(|anchor| anchor.kind == "page" && anchor.unique && anchor.id == label.label));
+    let base = source_url(url, anchor.map(|anchor| anchor.id.as_str()))?;
+    // The case's words for a quotation of three words or more are three or more ("follows from Chevron itself", the
+    // case's "from"): fewer stand anywhere, and paint no passage.
+    let words = |value: &str| value.split(|character: char| !character.is_alphanumeric()).filter(|word| !word.is_empty()).count();
+    if !found.correction.fragment.is_empty() && words(&found.correction.fragment) < 3 && words(quote) >= 3 {
         return Some(PassageLink { target: base, plan: None });
     }
-    let block = block.map_or_else(|| printed[0].clone(), |(start, end)| text[start..end].to_owned());
-    // A plain-text opinion wraps its lines with <br>, which no term may cross: a short quotation is its lines'.
-    let lined = printed.iter().flat_map(|quote| {
-        let lines = quote.split('\n').map(str::to_owned).collect::<Vec<_>>();
-        if (2..=3).contains(&lines.len()) { lines } else { vec![quote.clone()] }
-    }).collect::<Vec<_>>();
-    let mut plan = source_text_fragment_plan(&block, &page.page, &lined);
-    // Every directive's first word is found on the page first where the quotation stands, as a browser searches it;
-    // a plan of its lines that starts elsewhere ("U.S.C" before the one quoted) gives way to the plan of the whole.
-    if lined != printed && !plan.directives.iter().all(|directive| page.starts_inside(directive, &printed)) {
-        plan = source_text_fragment_plan(&block, &page.page, &printed);
-    }
-    Some(PassageLink { target: append_directives(&base, &plan.directives), plan: Some(plan) })
+    let text = page.text();
+    let spans = page.quoted_words(found, quote);
+    let (block, quotes) = if spans.is_empty() {
+        (found.text.clone(), vec![if found.correction.fragment.is_empty() { quote } else { found.correction.fragment.as_str() }.to_owned()])
+    } else {
+        let (start, end) = page.lines_around(&spans);
+        (text[start..end].to_owned(), spans.iter().map(|span| text[span.0..span.1].to_owned()).collect())
+    };
+    let plan = source_text_fragment_plan(&block, &page.page, &quotes);
+    let directives = if plan.source_safe_complete { plan.directives.clone() } else { Vec::new() };
+    Some(PassageLink { target: append_directives(&base, &directives), plan: Some(plan) })
 }
 
 /// The characters Law Web's reader asks /fetch for first (document.js: `end_char: offset + CHUNK + 1`, CHUNK

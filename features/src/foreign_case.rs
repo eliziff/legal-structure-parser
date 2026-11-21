@@ -5,7 +5,7 @@
 use crate::http::{self, Error, DAY};
 use legal_citations::reference_names::read_citations;
 use legal_citations::{Citation, Format};
-use legal_structure::NativeMarkupInput;
+use legal_structure_markup::NativeMarkupInput;
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -45,7 +45,7 @@ enum Asked {
 fn asked(text: &str) -> Vec<(&'static str, Asked)> {
     let read = read_citations(text);
     let mut asked = Vec::new();
-    let neutral = legal_structure::provider_citations(text, &read).into_iter()
+    let neutral = crate::provider_citations(text, &read).into_iter()
         .find(|cited| cited.family == "neutral" && cited.jurisdiction.as_deref() == Some("uk"));
     if let (Some(url), Some(cited)) = (read.iter().find_map(legal_citations::url::uk_caselaw), neutral) {
         asked.push(("tna", Asked::Tna { url, citation: cited.text.split_whitespace().collect::<Vec<_>>().join(" ") }));
@@ -112,7 +112,7 @@ pub struct JusticeLaws {
 pub fn justice_laws(text: &str, remote: bool) -> Result<Option<JusticeLaws>, Error> {
     // Claimed by the citation's key, never its wording ("the Canadian Charter of Rights and Freedoms" is the Canada Act
     // 1982's), the key without its version being the id the provider has always filed it under.
-    let key = legal_structure::citation_lookup_key(text);
+    let key = crate::citation_lookup_key(text);
     let Some(law) = legal_citations::url::justice_laws_unconsolidated(&key, legal_citations::format::Language::En) else { return Ok(None) };
     let id = key.split_once(':').map_or(key.as_str(), |(_, key)| key).to_owned();
     if let Some(title) = law.constitution {
@@ -124,7 +124,7 @@ pub fn justice_laws(text: &str, remote: bool) -> Result<Option<JusticeLaws>, Err
     }
     let Some(page) = published(&law.url, "text/html", None, Some(30 * DAY), "Justice Laws")? else { return Ok(None) };
     static TITLE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)<title>([^<]{1,300})</title>").expect("title"));
-    let Some(title) = TITLE.captures(&page).map(|found| legal_structure::decode_entities(&found[1]).split_whitespace().collect::<Vec<_>>().join(" "))
+    let Some(title) = TITLE.captures(&page).map(|found| legal_structure_markup::decode_entities(&found[1]).split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|title| !title.to_lowercase().starts_with("error") && !title.to_lowercase().starts_with("page not found"))
     else { return Ok(None) };
     Ok(Some(JusticeLaws { id, citation: law.citation, title, url: law.url, pdf_url: law.pdf_url }))
@@ -182,7 +182,7 @@ fn tna(url: String, citation: String) -> Result<Option<Found>, Error> {
         return Err(format!("{label}' XML for {citation} declares a DOCTYPE.").into());
     }
     static NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"<(?:\w+:)?FRBRname\s[^>]*value="([^"]+)""#).expect("FRBRname"));
-    let title = NAME.captures(&xml).map(|name| legal_structure::decode_entities(&name[1]).into_owned());
+    let title = NAME.captures(&xml).map(|name| legal_structure_markup::decode_entities(&name[1]).into_owned());
     let input = NativeMarkupInput::published("tna", &citation, &url, String::new(), Some(xml), Some(citation.clone()), false)
         .ok_or("The National Archives' reader is not built in.".to_owned())?;
     Ok(Some(Found { provider: "tna", id: citation.clone(), citation, title, pdf_url: Some(format!("{url}/data.pdf")), url,

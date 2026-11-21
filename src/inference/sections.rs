@@ -899,6 +899,790 @@ pub(super) fn statute_spine_from_lines(
     }
 }
 
+/// How an instrument sets a section's number at a line's start.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NumberForm {
+    /// Before its first subsection's: "5(1)", "5 (1)", "5. (1)", "5.—(1)".
+    Subsection,
+    /// With its period: "5. Text", "5." alone.
+    Period,
+    /// Bare: "5 Text", "5" alone.
+    Bare,
+    /// With a comma recognition printed for its period: "16, And be it further enacted".
+    Comma,
+}
+
+/// A section's number opening a line of an instrument, alone or before its text: its label, how it is set, the number
+/// of the subsection it opens with where one follows it, and where what follows the number opens in the line. A scan's
+/// own text layer sets it with a stray mark or two before it ("' 33. Goods", "=126. A notice"), spaces inside its
+/// subsection's brackets ("58( 1 )"), its number printed again misread before its text ("7. %. Every person"), or a
+/// comma for its period; its text may open on its first numbered or lettered paragraph ("5. 1. Le Barreau ...").
+/// The stray mark or two recognition set before a number ("' 33. Goods", "=126. A notice"): how much of the line they
+/// take. A quotation mark is none: a quoted provision's number is the quoted text's.
+fn stray_lead(line: &str) -> usize {
+    cached_regex!(LEAD, "^((?:[^\\p{L}\\p{N}\\s(\"\u{201c}\u{201d}\u{ab}\u{bb}]\\s*){1,2})\\d").captures(line).map_or(0, |found| found[1].len())
+}
+
+fn counted_number(line: &str) -> Option<(&str, NumberForm, Option<&str>, usize)> {
+    let lead = stray_lead(line);
+    let value = &line[lead..];
+    let found = cached_regex!(NUMBER, r"^(\d{1,3}(?:\.\d{1,3}){0,2}[A-Z]{0,2})(\.?)").captures(value)?;
+    let (label, period) = (found.get(1).unwrap().as_str(), !found[2].is_empty());
+    let rest = &value[found.get(0).unwrap().end()..];
+    if let Some(subsection) = cached_regex!(SUBSECTION, r"^\s*[—–\-]{0,2}\s*\(\s*(\d{1,2}(?:\.\d{1,2})?)\s*\)").captures(rest) {
+        let whole = subsection.get(0).unwrap();
+        // (TEMP lever "count-refs": a subsection's marker a lower-case word follows, "15 (1) and (2) of Ordinance 131",
+        // is a reference to the section, no opening of it.)
+        let refers = legal_structure_model::lever("count-refs")
+            && rest[whole.end()..].trim_start().starts_with(char::is_lowercase);
+        if refers {
+            return None;
+        }
+        if rest[whole.end()..].chars().next().is_none_or(|next| next.is_whitespace() || next.is_uppercase()) {
+            let open = line.len() - rest.len() + whole.as_str().find('(').unwrap();
+            return Some((label, NumberForm::Subsection, Some(subsection.get(1).unwrap().as_str()), open));
+        }
+    }
+    // (TEMP lever "count-forms": stops or a dash a scan sets after the number, "24... Whosoever", "67 .. Section",
+    // "5- No person", read as its stop, where a capital opens the words after them; never a contents leader of four stops or more.)
+    if legal_structure_model::lever("count-forms") && lead == 0 {
+        // (TEMP sub-levers, to price each form: "count-forms-nodash" reads no dash, "count-forms-nospace" no spaced stop.)
+        let sub = |name: &str| legal_structure_model::lever(name);
+        let stops = match (sub("count-forms-nodash"), sub("count-forms-nospace")) {
+            (false, false) => cached_regex!(STOPS, r"^(?:\s?\.{2,3}|\s\.{1,3}|-)\s+(\p{Lu})").captures(rest),
+            (true, false) => cached_regex!(STOPS_NODASH, r"^(?:\s?\.{2,3}|\s\.{1,3})\s+(\p{Lu})").captures(rest),
+            (false, true) => cached_regex!(STOPS_NOSPACE, r"^(?:\.{2,3}|-)\s+(\p{Lu})").captures(rest),
+            (true, true) => cached_regex!(STOPS_DOTS, r"^\.{2,3}\s+(\p{Lu})").captures(rest),
+        };
+        // (Sub-lever "count-forms-prose": only where the words after the stops read as a sentence, a lower-case word among
+        // the first three: "5- No person shall", never a clause heading "1 - DEFINITIONS".)
+        let stops = stops.filter(|found| !sub("count-forms-prose") || rest[found.get(1).unwrap().start()..].split_whitespace().take(3).any(|word| word.chars().any(char::is_lowercase) && word.chars().filter(|c| c.is_alphabetic()).all(char::is_lowercase)));
+        if let Some(stops) = stops {
+            return Some((label, NumberForm::Period, None, line.len() - rest.len() + stops.get(1).unwrap().start()));
+        }
+    }
+    let after = rest.trim_start();
+    let (spaced, at) = (after.len() < rest.len(), line.len() - after.len());
+    let opens = after.chars().next().is_some_and(|first| first.is_uppercase() || "\"'\u{201c}\u{ab}([".contains(first))
+        || cached_regex!(NESTED, r"^(?:\d{1,2}[.)°]|[a-z]{1,2}[.)])(?:\s|$)").is_match(after)
+        || cached_regex!(AGAIN, r"^(\S{1,3})\.\s+\p{Lu}")
+            .captures(after)
+            .is_some_and(|again| again[1].chars().any(|c| !c.is_alphanumeric() && c != '.'));
+    if period {
+        return (after.is_empty() || spaced && opens).then_some((label, NumberForm::Period, None, at));
+    }
+    if lead == 0 {
+        if let Some(comma) = cached_regex!(COMMA, r"^,\s+(\p{Lu}\S*)(\s+(?:and|et|or|ou)\b)?").captures(rest) {
+            if comma.get(2).is_none() {
+                return Some((label, NumberForm::Comma, None, line.len() - rest.len() + comma.get(1).unwrap().start()));
+            }
+        }
+    }
+    // A number whose next group is three digits is an amount ("12 500 $"); a regnal year heads a printed statute's
+    // page ("68 ELIZ. 2"); "3 to 14 Repealed" opens on the first of the sections it names.
+    let named = lead == 0
+        && (after.is_empty()
+            || spaced
+                && !cached_regex!(GROUPED, r"^\d{3}(?:[^\d]|$)").is_match(after)
+                && !cached_regex!(REGNAL, r"^(?:ELIZ|Eliz|GEO|Geo|EDW|Edw|VICT|Vict|WILL|Will)\.?\s").is_match(after)
+                && (opens || cached_regex!(RANGE, r"^(?:to|and|à|et)\s+\d").is_match(after)));
+    named.then_some((label, NumberForm::Bare, None, at))
+}
+
+/// Where a later subsection's marker opens on a line that repeats its open section's number before it ("1.1 (3)",
+/// "4. (2)", "5(2)"), set as a count sets a section's number (`counted_number`).
+pub(super) fn repeated_number(value: &str, number: &str) -> Option<usize> {
+    counted_number(value).filter(|(label, form, ..)| *label == number && *form == NumberForm::Subsection).map(|(.., at)| at)
+}
+
+/// A line opening on a mark recognition may have printed for a number: one to three digits, letters it confuses with
+/// digits or stray symbols (one character that reads as nothing, beside a digit), then a stop or a comma, a space and a
+/// capital ("So, The Benchers", "6y. The Library", "§5. The Secretary"). Where its words open in the line.
+fn misread_number(value: &str) -> Option<usize> {
+    let found = cached_regex!(MISREAD, "^(\\S{1,4})([.,])\\s+[\\p{Lu}\"\u{201c}(]").captures(value)?;
+    // (A number read behind a stray mark may be the misread one itself: "§5." for 55.)
+    if stray_lead(value) == 0 && counted_number(value).is_some() {
+        return None;
+    }
+    let body = found[1].trim_start_matches(['.', '\u{2018}', '\u{2019}', '\'', '"', '\u{201c}', '(']).chars().collect::<Vec<_>>();
+    if !(1..=3).contains(&body.len()) {
+        return None;
+    }
+    let count = |test: &dyn Fn(char) -> bool| body.iter().filter(|c| test(**c)).count();
+    let (digit, like, symbol) = (
+        count(&|c| c.is_ascii_digit()),
+        count(&|c| "IlioODQJjSsBGbZzgq".contains(c)),
+        count(&|c| !c.is_alphanumeric()),
+    );
+    let unknown = body.len() - digit - like - symbol;
+    // Letters alone are a word ("Sol."), or a clause's own mark ("b.", "ii."): two or more with a capital among them
+    // may be a number ("So," for 80, "Is." for 18).
+    let word = digit == 0
+        && symbol == 0
+        && (body.len() < 2
+            || !body.iter().any(|c| c.is_ascii_uppercase())
+            || body.len() > 2 && body[1..].iter().all(|c| c.is_ascii_lowercase()));
+    let last = found.get(0).unwrap().as_str().chars().next_back().map_or(0, char::len_utf8);
+    (unknown == 0 && digit + like > 0 && !word || unknown == 1 && digit > 0).then_some(found.get(0).unwrap().end() - last)
+}
+
+/// An instrument's sections, read by its count: every line a section's number opens (`counted_number`), and of those
+/// the chain climbing through the text that weighs most, no step over thirty numbers, a schedule's count its own. A
+/// number weighs whole where it is set as most of the count's are, a little less otherwise, and less the fewer lines its
+/// text runs to before the next number (a contents list's entry, a list's item); of chains weighing alike, the one
+/// through the later lines is the text's. A number the chain passes over is a list's inside a section, a table's row, a
+/// page's. Between two of the count's numbers that leave whole numbers out, the lines opening on a misread mark
+/// (`misread_number`) bear the missing numbers, where there are as many such lines as numbers missing (four at most).
+/// Decimals under whole numbers that head them ("1." over "1.1", "1.2") are those articles' clauses, read as the text's
+/// numbered paragraphs, not sections set between. Empty where the text counts no three sections (two, counting from 1).
+/// (`second`, TEMP lever "count-2": a decimal part printed with a leading zero stands before the ones without, "31.06"
+/// before "31.1"; only a whole number that is a title alone, its decimal within two lines, heads clauses; and a
+/// segment whose numbers a later segment counts again, at most a quarter of them ending a sentence before the next, is a
+/// contents list and counts nothing.)
+/// (`gaps`, TEMP lever "count-gaps": a number still left out between two of the count's numbers is on the one line
+/// between them that opens on it as printed, else on the one line that opens a character off it, `opens_on`.
+/// `related`, TEMP lever "count-related": a provision printed under the line naming where it was enacted, a
+/// consolidation's related provisions ("— 2002, c. 8, s. 185"), bears the number that line names. Under `second` a
+/// number alone on its line also weighs a little less than the same number printed with its text.)
+pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: CountRules) -> Vec<SectionMark> {
+    let CountRules { second, gaps, related, loose, wide, one_gap } = rules;
+    struct Number<'a> {
+        line: usize,
+        lead: usize,
+        label: &'a str,
+        form: NumberForm,
+        at: usize,
+        key: ([u32; 3], &'a str),
+        /// How many lines its text runs to before the next number of its segment: twenty at most.
+        runs: usize,
+        /// Its line prints the number and no more.
+        alone: bool,
+    }
+    /// A line's text without the space around it, and how much stood before it.
+    fn trimmed<'a>(line: &Line<'a>) -> (usize, &'a str) {
+        let trimmed = line.text.trim_start_matches(super::instrument::instrument_space);
+        (line.text.len() - trimmed.len(), trimmed.trim_end_matches(super::instrument::instrument_space))
+    }
+    let mut segments: Vec<Vec<Number<'_>>> = vec![Vec::new()];
+    let instruments = legal_structure_model::lever("count-instruments");
+    let mut titled = false;
+    let mut title_line = String::new();
+    let mut titled_segments: Vec<usize> = Vec::new();
+    let mut title_at = 0usize;
+    // (TEMP lever "count-amend": an amending Act's replacement text, from a line closing on "substituted therefor:",
+    // "lui est substituée :", "remplacé par le suivant :" to its next amending section ("2. La section sept de l'acte ...",
+    // "3. Section sixty-four of the ...") or to the Act's own next number, numbers its own sections, none of the Act's.)
+    let amend = legal_structure_model::lever("count-amend");
+    // (`seen`, `last`: the replacement text has printed a number of its own, and its last. The Act's own next number ends
+    // it, once the replacement has printed one and where it does not go on with the replacement's own count.)
+    let (mut replacing, mut outer, mut seen, mut last, mut quoted) = (false, 0u32, false, None::<u32>, None::<bool>);
+    for (index, line) in source.iter().enumerate() {
+        let (lead, value) = trimmed(line);
+        if amend {
+            let amending = cached_regex!(
+                AMENDING,
+                r"(?i)^(?:[^\p{L}\p{N}\s]\s*){0,2}(?:\S{1,4}[.,]{1,2}|\d{1,4}[A-Z]?)\s+(?:\([a-z0-9]{1,3}\)\s+)?(?:(?:(?:la|le|les|the)\s+|l['\u{2019}]\s*)(?:premier\s+|first\s+|following\s+(?:new\s+)?)?(?:section|sections|sous-section|sous-sections|paragraphe|article|sub-section|sub-sections|subsection|subsections|clause|clauses|paragraph|paragraphs|schedule|schedules|annexe|annexes|annex|form|formule)\b|(?:section|sections|sub-section|sub-sections|subsection|subsections|article|paragraph|paragraphs|clause|clauses|schedule|schedules|annexe|annexes|annex|form|formule)\b[^.;:]{0,80}?\b(?:of|de|du|des)\b)"
+            )
+            .is_match(value);
+            // (A number alone on its line, its amending formula opening the next: "2" / "Section 1 of the Regulation is
+            // amended ...".)
+            let digits_only = value.trim_end_matches(['.', ',']);
+            let alone_amending = !digits_only.is_empty() && digits_only.bytes().all(|b| b.is_ascii_digit())
+                && source.get(index + 1).is_some_and(|next| {
+                    cached_regex!(
+                        AMENDING_NEXT,
+                        r"(?i)^(?:(?:(?:la|le|les|the)\s+|l['\u{2019}]\s*)(?:premier\s+|first\s+|following\s+(?:new\s+)?)?(?:section|sections|sous-section|sous-sections|paragraphe|article|sub-section|sub-sections|subsection|subsections|clause|clauses|paragraph|paragraphs|schedule|schedules|annexe|annexes|annex|form|formule)\b|(?:section|sections|sub-section|sub-sections|subsection|subsections|article|paragraph|paragraphs|clause|clauses|schedule|schedules|annexe|annexes|annex|form|formule)\b[^.;:]{0,80}?\b(?:of|de|du|des)\b)"
+                    )
+                    .is_match(trimmed(next).1)
+                });
+            let amending = amending || alone_amending;
+            // (A replacement quoted from its first line closes with its quotation: "“5). PUBLIC PARK ... ”".)
+            if replacing && quoted.is_none() && !value.is_empty() {
+                quoted = Some(value.starts_with(['"', '\u{201c}', '\u{ab}']));
+            }
+            let unquoted = replacing && quoted == Some(true) && value.trim_end_matches(['.', ';', ',']).ends_with(['"', '\u{201d}', '\u{bb}']);
+            let number = counted_number(value).and_then(|(label, ..)| label.split('.').next().and_then(|whole| whole.trim_end_matches(|c: char| c.is_ascii_uppercase()).parse::<u32>().ok()));
+            let goes_on = replacing
+                && seen
+                && number.is_some_and(|number| outer > 0 && number == outer + 1 && last.is_none_or(|last| number != last + 1));
+            let enacting = cached_regex!(
+                ENACTING,
+                r"^(?:Be it (?:therefore |further )?enacted|BE IT (?:THEREFORE )?ENACTED|An? (?:Act|Ordinance|ACT|ORDINANCE|By-law|BY-LAW)\b|Sa Majest|HER MAJESTY|Her Majesty, by and with)"
+            )
+            .is_match(value);
+            if unquoted {
+                // (The quotation's last line is the replacement's; what follows it is the Act's again.)
+                (replacing, seen, last, quoted) = (false, false, None, None);
+                continue;
+            }
+            if amending || enacting || goes_on {
+                (replacing, seen, last, quoted) = (false, false, None, None);
+            } else if replacing {
+                if number.is_some() {
+                    (seen, last) = (true, number);
+                }
+                continue;
+            }
+            // (Only a line closing on its colon, its parentheses closed: a source note broken at "(Substitu-" is none. A
+            // closing word broken over the line, "remplacée par la sui-" / "vante :", closes on the next.)
+            let closed = value.matches('(').count() <= value.matches(')').count();
+            let broken = index > 0
+                && cached_regex!(REPLACING_BROKEN, r"(?i)^(?:vante?s?|stituted?(?:\s+therefor)?)\s*:\s*[\u{2014}\u{2013}\-]*\s*$").is_match(value)
+                && cached_regex!(REPLACING_START, r"(?i)(?:remplac|substitu|sub-)").is_match(trimmed(&source[index - 1]).1);
+            // (A trigger naming only a subsection, a paragraph or a clause replaces no section: "(c) by repealing subsection
+            // (3) and substituting the following:".)
+            let lower_only = cached_regex!(REPLACING_LOWER, r"(?i)\b(?:subsections?|sub-sections?|paragraphs?|subparagraphs?|clauses?|paragraphes?|alinéas?)\b").is_match(value)
+                && !cached_regex!(REPLACING_WHOLE, r"(?i)(?:^|[^\-\p{L}])(?:sections?|articles?)\b")
+                    .is_match(value.split_once(char::is_whitespace).map_or("", |(_, rest)| rest));
+            if closed
+                && !lower_only
+                && (broken
+                    || cached_regex!(
+                        REPLACING,
+                        r"(?i)(?:substitu\w*(?:\s+therefor)?|remplac\w*\s+par\s+(?:le|la|les)\s+suivante?s?|remplac\w*\s+par\s+ce\s+qui\s+suit|substitution\s+therefor\s+of\s+the\s+following(?:\s+[\p{L}\-]+){0,2})\s*:\s*[\u{2014}\u{2013}\-]*\s*$"
+                    )
+                    .is_match(value))
+            {
+                replacing = true;
+            }
+        }        if super::instrument::instrument_top(value, false)
+            .is_some_and(|(kind, ..)| matches!(kind, "schedule" | "exhibit" | "annex" | "appendix"))
+        {
+            segments.push(Vec::new());
+            continue;
+        }
+        // ("Section 5." names its number by its word.)
+        let word = ["Section", "SECTION"]
+            .into_iter()
+            .find_map(|word| value.strip_prefix(word).filter(|rest| rest.starts_with([' ', '\t'])))
+            .map_or(0, |rest| value.len() - rest.trim_start().len());
+        // (TEMP lever "count-instruments": a volume binds several instruments, each counting its own sections. After a line
+        // that opens on an instrument's title, "An Act respecting Solicitors", a count that starts again at 1
+        // below where it stands opens the instrument's own segment, so its "17.—(1)" is its 17 and not passed over.)
+        // (Never a citation, "Loi sur la faillite … (L.R.C. 1985, ch. B-3)", nor a title running on from a sentence: the
+        // line before ends one, or is a short heading.)
+        let before_ends = index == 0 || {
+            let before = trimmed(&source[index - 1]).1;
+            before.is_empty() || cached_regex!(BEFORE_ENDS, r#"[.;:!?]["”)]?$"#).is_match(before) || before.split_whitespace().count() <= 6
+        };
+        if instruments
+            && before_ends
+            && cached_regex!(INSTRUMENT_TITLE, r"^(?:An Act|AN ACT|An Ordinance|AN ORDINANCE|Loi |LOI )\b").is_match(value)
+            && !cached_regex!(INSTRUMENT_CITED, r"\((?:L\.R\.C\.|R\.S\.|S\.R\.|L\.R\.)|\b(?:c\.|ch\.|chap\.)\s*[A-Z]?-?\d").is_match(value)
+        {
+            titled = true;
+            title_at = index;
+            title_line = value.chars().take(50).collect();
+            continue;
+        }
+        let Some((label, form, subsection, at)) = counted_number(&value[word..]) else { continue };
+        // (An instrument's short-title section opens its own count too, wherever the count stands above 1: "1. This Act
+        // may be cited as The Ontario Insurance Act", after a book's numbered notes on it.)
+        if instruments
+            && label == "1"
+            && cached_regex!(SHORT_TITLE, r"(?i)^\S{1,4}\s+(?:this|the present)\s+(?:act|ordinance|regulation|by-law)s?\s+may\s+be\s+cited|^\S{1,4}\s+(?:la\s+présente|le\s+présent|cette)\s+(?:loi|ordonnance|règlement)\s+(?:peut|pourra)\s+être\s+cit").is_match(value)
+        {
+            titled = true;
+            title_at = index;
+            title_line = value.chars().take(50).collect();
+        }
+        if std::mem::take(&mut titled) {
+            let whole = label.split('.').next().and_then(|whole| whole.parse::<u32>().ok()).unwrap_or(0);
+            let standing = segments.last().and_then(|segment| segment.iter().map(|n| n.key.0[0]).max()).unwrap_or(0);
+            // (Its "1." within twelve lines of the title: an enacting formula and a short title between, no section's body.)
+            if whole == 1 && standing > whole && index - title_at <= 12 {
+                segments.push(Vec::new());
+                titled_segments.push(segments.len() - 1);
+                // TEMP diagnostic (remove before landing; prints only with LEGALPDF_DEBUG_GAPS set).
+                if std::env::var_os("LEGALPDF_DEBUG_GAPS").is_some() {
+                    eprintln!("INSTRUMENT after {standing}: title {title_line:?} first {:?}", value.chars().take(50).collect::<String>());
+                }
+            }
+        }
+        let segment = segments.last_mut().unwrap();
+        // "5(2)" under "5(1)" is its section's subsection.
+        if subsection.is_some_and(|number| number != "1") && segment.iter().any(|other| other.label == label) {
+            continue;
+        }
+        let digits = label.trim_end_matches(|c: char| c.is_ascii_uppercase());
+        let mut parts = digits.split('.').enumerate().map(|(at, part)| {
+            let value = part.parse::<u32>().unwrap_or(0);
+            if second && at > 0 && !part.starts_with('0') { 1000 + value } else { value }
+        });
+        let key = ([parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0)], &label[digits.len()..]);
+        let alone = value[word..].strip_prefix(label).is_some_and(|rest| matches!(rest, "" | "." | ","));
+        if amend && key.0[1] == 0 {
+            outer = key.0[0];
+        }
+        segment.push(Number { line: index, lead, label, form, at: word + at, key, runs: 20, alone });
+    }
+    for segment in &mut segments {
+        for at in 0..segment.len().saturating_sub(1) {
+            segment[at].runs = (segment[at + 1].line - segment[at].line).clamp(1, 20);
+        }
+    }
+    // The chain climbing through the numbers that weighs most; `usual`: the form whose numbers weigh whole.
+    let chain = |numbers: &[Number<'_>], usual: Option<NumberForm>| -> Vec<usize> {
+        let weight = |number: &Number<'_>| {
+            let set = usual.is_none() && number.form != NumberForm::Comma
+                || usual == Some(number.form)
+                || number.form == NumberForm::Subsection;
+            (if set { 1.0 } else { 0.9 }) * (1.0 - 0.2 / number.runs as f64) * if second && number.alone { 0.9 } else { 1.0 }
+        };
+        let mut best: Vec<f64> = numbers.iter().map(weight).collect();
+        let mut from: Vec<Option<usize>> = vec![None; numbers.len()];
+        for j in 0..numbers.len() {
+            // (A number counts on from one of the few thousand numbers before it: a bound on the reading's work.)
+            for i in j.saturating_sub(4096)..j {
+                if numbers[i].key < numbers[j].key && numbers[j].key.0[0] - numbers[i].key.0[0] <= 30 {
+                    let score = best[i] + weight(&numbers[j]);
+                    if score > best[j] + 1e-9 || (score - best[j]).abs() <= 1e-9 && from[j].is_some() {
+                        (best[j], from[j]) = (score, Some(i));
+                    }
+                }
+            }
+        }
+        let mut end = None::<usize>;
+        for j in 0..numbers.len() {
+            if end.is_none_or(|end| best[j] >= best[end] - 1e-9) {
+                end = Some(j);
+            }
+        }
+        let mut taken = Vec::new();
+        while let Some(at) = end {
+            taken.push(at);
+            end = from[at];
+        }
+        taken.reverse();
+        taken
+    };
+    // Each segment's marks, the labels its chain counts, and how many of the chain's numbers end a sentence or a clause
+    // before the next.
+    let mut counts: Vec<(Vec<(usize, SectionMark)>, Vec<&str>, usize, usize, usize)> = Vec::new();
+    for (segment_at, mut numbers) in segments.into_iter().enumerate() {
+        let mut marks: Vec<(usize, SectionMark)> = Vec::new();
+        let whole = |number: &Number<'_>| number.key.0[1] == 0;
+        let wholes = numbers.iter().filter(|number| whole(number)).count();
+        let headed = numbers
+            .windows(2)
+            .filter(|pair| whole(&pair[0]) && !whole(&pair[1]) && pair[1].key.0[0] == pair[0].key.0[0] && (!second || pair[0].runs <= 2))
+            .count();
+        if wholes >= 2 && headed * 2 >= wholes {
+            numbers.retain(whole);
+        }
+        if numbers.len() < 2 {
+            continue;
+        }
+        let first = chain(&numbers, None);
+        let usual = [NumberForm::Subsection, NumberForm::Period, NumberForm::Bare]
+            .into_iter()
+            .max_by_key(|form| first.iter().filter(|&&at| numbers[at].form == *form).count());
+        let taken = chain(&numbers, usual);
+        // TEMP diagnostic (remove before landing; prints only with LEGALPDF_DEBUG_GAPS set): each number the chain keeps,
+        // its line and text, and each number printed again that it does not keep.
+        if std::env::var_os("LEGALPDF_DEBUG_GAPS").is_some() {
+            for &at in &taken {
+                eprintln!("TAKEN {} line {} alone {} runs {} {:?}", numbers[at].label, numbers[at].line, numbers[at].alone, numbers[at].runs, source[numbers[at].line].text.chars().take(40).collect::<String>());
+            }
+            for (at, number) in numbers.iter().enumerate().filter(|(at, _)| !taken.contains(at)) {
+                eprintln!("PASSED {} line {} {:?}", number.label, number.line, source[number.line].text.chars().take(40).collect::<String>());
+                let _ = at;
+            }
+        }
+        if taken.len() < 2 || taken.len() == 2 && numbers[taken[0]].key.0[0] != 1 {
+            continue;
+        }
+        let mut mark = |index: usize, lead: usize, at: usize, label: String, period: bool| {
+            marks.push((index, counted_mark(text, &source[index], lead, at, label, period)));
+        };
+        for &at in &taken {
+            let number = &numbers[at];
+            mark(number.line, number.lead, number.at, number.label.to_owned(), matches!(number.form, NumberForm::Period | NumberForm::Comma));
+        }
+        for pair in taken.windows(2) {
+            let (before, after) = (&numbers[pair[0]], &numbers[pair[1]]);
+            let missing = (after.key.0[0] - before.key.0[0]).saturating_sub(1) as usize;
+            // (TEMP lever "count-gaps-10": the looser forms restore numbers in a gap of up to ten.)
+            let cap = if loose && wide { 10 } else { 4 };
+            if !(1..=cap).contains(&missing) || !whole(before) || !whole(after) {
+                continue;
+            }
+            let misread = (before.line + 1..after.line)
+                .filter_map(|line| {
+                    let (lead, value) = trimmed(&source[line]);
+                    misread_number(value).map(|at| (line, lead, at))
+                })
+                .collect::<Vec<_>>();
+            // TEMP diagnostic (remove before landing; prints only with LEGALPDF_DEBUG_GAPS set): each gap and its misread lines.
+            if std::env::var_os("LEGALPDF_DEBUG_GAPS").is_some() {
+                eprintln!("GAP {}..{} missing {} misread {:?} | lines {}..{} {:?} .. {:?}", before.label, after.label, missing,
+                    misread.iter().map(|(line, ..)| source[*line].text.chars().take(30).collect::<String>()).collect::<Vec<_>>(),
+                    before.line, after.line, source[before.line].text.chars().take(40).collect::<String>(),
+                    source[after.line].text.chars().take(40).collect::<String>());
+                for line in before.line + 1..after.line {
+                    let (_, value) = trimmed(&source[line]);
+                    for number in before.key.0[0] + 1..after.key.0[0] {
+                        if let Some(found) = opens_on(value, &number.to_string(), loose) {
+                            eprintln!("    candidate {number} {found:?} {:?}", value.chars().take(50).collect::<String>());
+                        }
+                    }
+                }
+            }
+            // (Lines taken by their place alone only in a gap of four at most.)
+            if missing <= 4 && misread.len() == missing {
+                for (place, (line, lead, at)) in misread.into_iter().enumerate() {
+                    mark(line, lead, at, (before.key.0[0] as usize + 1 + place).to_string(), true);
+                }
+                continue;
+            }
+            if !gaps {
+                continue;
+            }
+            // First the lines that print a missing number itself, each number on its one such line; then a number still
+            // missing on the one line, printing none of them, that opens a character off it. Each stands after the
+            // number before it.
+            let window: Vec<(usize, usize, &str)> = (before.line + 1..after.line)
+                .map(|line| {
+                    let (lead, value) = trimmed(&source[line]);
+                    (line, lead, value)
+                })
+                .collect();
+            let out: Vec<String> = (before.key.0[0] + 1..after.key.0[0]).map(|number| number.to_string()).collect();
+            let one = |number: &str, exact: bool, printed: &[bool]| {
+                let mut lines = window.iter().enumerate().filter_map(|(at, (_, _, value))| {
+                    let (is_exact, content) = opens_on(value, number, loose)?;
+                    (is_exact == exact && !printed.get(at).copied().unwrap_or(false)).then_some((at, content))
+                });
+                let line = lines.next()?;
+                lines.next().is_none().then_some(line)
+            };
+            let fits = |list: &[(usize, usize, usize)]| list.windows(2).all(|pair| pair[0].1 < pair[1].1);
+            // (number's place among those left out, line's place in the window, where its words open)
+            let exact: Vec<(usize, usize, usize)> =
+                out.iter().enumerate().filter_map(|(n, number)| one(number, true, &[]).map(|(at, content)| (n, at, content))).collect();
+            let printed: Vec<bool> = window
+                .iter()
+                .map(|(_, _, value)| {
+                    // (Under `loose`, a line printing either end of the gap stands for neither number inside it.)
+                    let ends = [before.key.0[0].to_string(), after.key.0[0].to_string()];
+                    out.iter().chain(ends.iter().filter(|_| loose)).any(|number| opens_on(value, number, loose).is_some_and(|(exact, _)| exact))
+                })
+                .collect();
+            let mut found = if fits(&exact) { exact.clone() } else { Vec::new() };
+            for (n, number) in out.iter().enumerate().filter(|(n, _)| !exact.iter().any(|(taken, ..)| taken == n)) {
+                let Some((at, content)) = one(number, false, &printed) else { continue };
+                let mut tried = found.clone();
+                tried.push((n, at, content));
+                tried.sort_unstable();
+                if fits(&tried) {
+                    found = tried;
+                }
+            }
+            // (TEMP lever "count-gap-one": one number missing and no line naming it, the one line of the gap that opens on a
+            // short mark, its stops, and a capital: "Be. Whereas" for 35, "%. Whosoever" for 5, "aig." for 219. Never a
+            // saint's, a statute's or a section's abbreviation, nor a sentence going on in lower case.)
+            if one_gap && missing == 1 && found.is_empty() {
+                let mark_re = cached_regex!(GAP_ONE, "^[^\\p{L}\\p{N}\\s]{0,3}\\s?\\S{1,5}?[.,;:]+\\s+[\"\u{201c}\u{2018}(]?\\p{Lu}");
+                let bad = |value: &str| {
+                    cached_regex!(GAP_ONE_BAD, r"^\W{0,3}(?:St|R\.?\s?S|BR|Sec|Art|Chap)\b").is_match(value)
+                        || cached_regex!(GAP_ONE_LOWER, r"^\W{0,3}\p{Ll}").is_match(value)
+                            && !cached_regex!(GAP_ONE_SHORT, r"^\W{0,3}\p{Ll}{1,3}[.,]").is_match(value)
+                };
+                let mut lines = window.iter().enumerate().filter(|(_, (_, _, value))| !bad(value) && mark_re.is_match(value));
+                if let (Some((at, &(_, _, value))), None) = (lines.next(), lines.next()) {
+                    let content = cached_regex!(GAP_ONE_AT, r"^[^\p{L}\p{N}\s]{0,3}\s?\S{1,5}?[.,;:]+\s+").find(value).map_or(0, |found| found.end());
+                    found.push((0, at, content));
+                }
+            }
+            // (TEMP lever "count-gap-k": two to four numbers missing and no line naming one, the gap's lines that open on a
+            // short mark, its stops and a capital (as count-gap-one reads them; never a subsection's "(2)."): as many as the
+            // numbers missing, each names the next in turn; else a mark recognition garbled before its last figures, "£0."
+            // or "#6.", names the one missing number ending in them.)
+            if (2..=4).contains(&missing)
+                && found.is_empty()
+                && legal_structure_model::lever("count-gap-k")
+            {
+                let mark_re = cached_regex!(GAP_K, "^[^\\p{L}\\p{N}\\s]{0,3}\\s?\\S{1,5}?[.,;:]+\\s+[\"\u{201c}\u{2018}(]?\\p{Lu}");
+                let bad = |value: &str| {
+                    cached_regex!(GAP_K_SUB, r"^\(\s*\d").is_match(value)
+                        || cached_regex!(GAP_K_BAD, r"^\W{0,3}(?:St|R\.?\s?S|BR|Sec|Art|Chap)\b").is_match(value)
+                        || cached_regex!(GAP_K_LOWER, r"^\W{0,3}\p{Ll}").is_match(value)
+                            && !cached_regex!(GAP_K_SHORT, r"^\W{0,3}\p{Ll}{1,2}[.,]").is_match(value)
+                };
+                let at_content = |value: &str| cached_regex!(GAP_K_AT, r"^[^\p{L}\p{N}\s]{0,3}\s?\S{1,5}?[.,;:]+\s+").find(value).map_or(0, |found| found.end());
+                let marked: Vec<(usize, &str)> = window.iter().enumerate()
+                    .filter(|(_, (_, _, value))| !bad(value) && mark_re.is_match(value))
+                    .map(|(at, &(_, _, value))| (at, value))
+                    .collect();
+                // (A mark printed wholly in figures names its own number: "4." in a gap of 23 and 24 is a list's item.)
+                let legible = |n: usize, value: &str| cached_regex!(GAP_K_WHOLE, r"^(\S{1,8}?)[.,;:]+\s").captures(value).and_then(|c| c.get(1)).is_some_and(|token| token.as_str().bytes().all(|b| b.is_ascii_digit()) && token.as_str() != out[n]);
+                if marked.len() == missing && !marked.iter().enumerate().any(|(n, &(_, value))| legible(n, value)) {
+                    found.extend(marked.iter().enumerate().map(|(n, &(at, value))| (n, at, at_content(value))));
+                } else {
+                    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+                    for &(at, value) in &marked {
+                        let Some(token) = cached_regex!(GAP_K_TOKEN, r"^(\S{1,8}?)[.,;:]+\s").captures(value).map(|c| c.get(1).map_or("", |m| m.as_str())) else { continue };
+                        // (A token opening on a quotation mark is quoted matter running on, "“9, The Chief Justice", no number.)
+                        if token.starts_with(['"', '\u{201c}', '\u{2018}', '\u{ab}']) {
+                            continue;
+                        }
+                        let tail = token.trim_start_matches(|c: char| !c.is_ascii_digit());
+                        if tail.is_empty() || tail.len() == token.len() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+                            continue;
+                        }
+                        let named: Vec<usize> = (0..missing).filter(|&n| out[n].ends_with(tail) && out[n] != tail).collect();
+                        if let [n] = named[..] {
+                            pairs.push((n, at, at_content(value)));
+                        }
+                    }
+                    for &(n, at, content) in &pairs {
+                        if pairs.iter().filter(|other| other.0 == n).count() == 1 {
+                            found.push((n, at, content));
+                        }
+                    }
+                }
+            }
+            // (TEMP lever "count-garbled": one number missing and no tier naming a line, the one line of the gap where,
+            // after a margin note's words, recognition printed the number's first figure and noise, its first subsection's
+            // "(1)" after it: "Augment °f a   3*|(i)  jn  this  section" for 31. A legible number, "1." or "36", is none.)
+            if missing == 1
+                && found.is_empty()
+                && legal_structure_model::lever("count-garbled")
+            {
+                if let Some(first) = out[0].chars().next().filter(char::is_ascii_digit) {
+                    if let Ok(garbled) = regex::Regex::new(&format!(r"^(?:\S.{{0,40}}?\s)?{first}[^\d\s(.,]{{1,3}}\s*\((?:i|l|I|1)\)")) {
+                        let mut lines = window.iter().enumerate().filter(|(_, (_, _, value))| garbled.is_match(value));
+                        if let (Some((at, &(_, _, value))), None) = (lines.next(), lines.next()) {
+                            // (Its words open at the misread "(i)", so that marker is read as its first subsection's.)
+                            let content = garbled.find(value).map_or(0, |found| value[..found.end()].rfind('(').unwrap_or(found.end()));
+                            found.push((0, at, content));
+                        }
+                    }
+                }
+            }
+            for (n, at, content) in found {
+                let (line, lead, _) = window[at];
+                mark(line, lead, content, out[n].clone(), true);
+            }
+        }
+        let ends = taken
+            .windows(2)
+            .filter(|pair| {
+                source[numbers[pair[0]].line..numbers[pair[1]].line].iter().any(|line| {
+                    let value = line.text.trim();
+                    cached_regex!(ENDS, "[.;:][\"\u{201d})]?$").is_match(value) && !cached_regex!(ALONE, r"^\d+(\.\d+)*\.?$").is_match(value)
+                })
+            })
+            .count();
+        // (Taken numbers whose entry runs on into the next number within two lines: a contents list's entries. A section's
+        // number alone in its margin, its text on the lines after, runs on further.)
+        // (Under count-instruments: the taken numbers standing alone on their line. A contents list printing its numbers
+        // alone ahead of Acts that print theirs inline is the volume's list, however long its entries' titles run.)
+        let short = taken.iter().filter(|&&at| numbers[at].alone).count();
+        counts.push((marks, taken.iter().map(|&at| numbers[at].label).collect(), ends, segment_at, short));
+    }
+    let mut marks = Vec::new();
+    for k in 0..counts.len() {
+        let (_, labels, ends, _, short) = &counts[k];
+        let again = counts[k + 1..]
+            .iter()
+            .any(|(_, later, ..)| later.iter().filter(|label| labels.contains(label)).count() * 2 >= labels.len());
+        // (Under count-instruments, a segment an instrument's title follows whose taken numbers mostly run on into the
+        // next within two lines is the volume's contents list, "23" / "25" over the Acts.)
+        // (Nearly all its numbers alone, nine in ten, and a later instrument's own count printing nearly all of its inline.)
+        let inline_after = counts[k + 1..].iter().any(|(_, later, _, at, alone)| {
+            titled_segments.contains(at) && later.len() >= 3 && *alone * 10 <= later.len()
+        });
+        if instruments && inline_after && *short * 10 >= labels.len() * 9 {
+            // TEMP diagnostic (remove before landing; prints only with LEGALPDF_DEBUG_GAPS set).
+            if std::env::var_os("LEGALPDF_DEBUG_GAPS").is_some() {
+                eprintln!("CONTENTS dropped {} numbers, first {:?} lines {:?}", labels.len(), labels.iter().take(8).collect::<Vec<_>>(),
+                    counts[k].0.iter().take(4).map(|(line, _)| source[*line].text.chars().take(30).chain(" | ".chars()).chain(source.get(line + 1).map_or("", |next| next.text).chars().take(40)).collect::<String>()).collect::<Vec<_>>());
+            }
+            continue;
+        }
+        if second && again && ends * 4 <= labels.len().saturating_sub(1) {
+            continue;
+        }
+        marks.extend(counts[k].0.iter().cloned());
+    }
+    if related {
+        for index in 0..source.len() {
+            let (_, heading) = trimmed(&source[index]);
+            let Some(named) = cached_regex!(
+                NAMED,
+                r"^[\u{2014}\u{2013}\-]\s*\d{4},\s*(?:c|ch)\.\s*[\p{L}\p{N}.\-]+,\s*(?:ss?|art)\.\s*(\d{1,3}(?:\.\d{1,3})*)"
+            )
+            .captures(heading) else {
+                continue;
+            };
+            let found = (index + 1..(index + 5).min(source.len())).find_map(|next| {
+                let (lead, value) = trimmed(&source[next]);
+                let (label, form, subsection, at) = counted_number(value)?;
+                (label == &named[1] && subsection.is_none_or(|number| number == "1")).then(|| (next, lead, at, label.to_owned(), form))
+            });
+            if let Some((next, lead, at, label, form)) = found {
+                if !marks.iter().any(|(line, _)| *line == next) {
+                    let period = matches!(form, NumberForm::Period | NumberForm::Comma);
+                    marks.push((next, counted_mark(text, &source[next], lead, at, label, period)));
+                }
+            }
+        }
+    }
+    let mut marks: Vec<SectionMark> = marks.into_iter().map(|(_, mark)| mark).collect();
+    marks.sort_by_key(|mark| mark.start);
+    marks
+}
+
+/// Which of the count's later rules are on (TEMP levers "count-2", "count-gaps", "count-related"; remove before landing).
+#[derive(Clone, Copy, Default)]
+pub(super) struct CountRules {
+    pub second: bool,
+    pub gaps: bool,
+    /// TEMP lever "count-gaps-2": the looser forms of a restored number (`opens_on`).
+    pub loose: bool,
+    /// TEMP lever "count-gaps-10": gaps of up to ten numbers for the looser forms.
+    pub wide: bool,
+    /// TEMP lever "count-gap-one": one number missing, the one line of its gap that opens on a short mark.
+    pub one_gap: bool,
+    pub related: bool,
+}
+
+/// A count's mark for the section a line opens: `lead` what stands before its number, `at` where its words open after it.
+fn counted_mark(text: &ScalarText<'_>, line: &Line<'_>, lead: usize, at: usize, label: String, period: bool) -> SectionMark {
+    SectionMark {
+        style: section_style(&label, period),
+        label,
+        start: text.utf16_of_byte(line.byte_start + lead),
+        content_start: text.utf16_of_byte(line.byte_start + lead + at),
+        family: if period { SectionFamily::DotTerm } else { SectionFamily::Bare },
+        aliases: Vec::new(),
+    }
+}
+
+/// How a line opens on a number its count leaves out (`digits`), and where its words open: on the number as printed
+/// (true), a stray mark or two before it aside, then a stop or a comma (or neither) and its text, which opens on a
+/// capital or a quotation mark, prints the number again ("148. 148 No person") or is its subsection (1); or on a mark of
+/// the number's length one character off it (false: a figure among its characters, the letters recognition confuses
+/// with figures read as them), then a stop or a comma, a space and a capital. None otherwise: a sentence run on from the
+/// line above ("13. of this By-Law"), a range ("14-16"), a quoted section's number.
+/// (`loose`, TEMP lever "count-gaps-2": the number as printed may be followed by any stops, commas, colons or dashes,
+/// "81,", "59-", "67 ..", where words that open in lower case do not follow; a mark may stand for it whose characters are
+/// figures or letters and signs recognition prints for figures ("Itt," 111, "1co." 100, "&4." 54), one of them read
+/// right, at most one wrong (two of three or more), then stops and no lower-case word; never a quoted or bracketed
+/// number, and never "/".)
+fn opens_on(value: &str, digits: &str, loose: bool) -> Option<(bool, usize)> {
+    if loose {
+        return loose_opens_on(value, digits);
+    }
+    let lead = cached_regex!(STRAY, "^(?:[^\\p{L}\\p{N}\\s(\"\u{201c}\u{201d}\u{2018}\u{2019}'\u{ab}\u{bb}]\\s*){0,2}")
+        .find(value)
+        .map_or(0, |found| found.end());
+    let rest = &value[lead..];
+    if let Some(after) = rest.strip_prefix(digits) {
+        let printed = lead + digits.len();
+        if let Some(tail) = cached_regex!(TAIL, r"^([.,:]?)(?:\s+|$)").captures(after) {
+            let text = &after[tail.get(0).unwrap().end()..];
+            let stopped = !tail[1].is_empty();
+            let opens = text.starts_with(|c: char| c.is_uppercase() || matches!(c, '"' | '\u{201c}' | '\u{2018}'));
+            if !text.starts_with(char::is_lowercase) && (text.is_empty() && stopped || opens || stopped && text.starts_with(digits)) {
+                return Some((true, printed + tail.get(0).unwrap().end()));
+            }
+        }
+        if let Some(first) = cached_regex!(FIRST, r"^[.,]?\s*[\u{2014}\u{2013}\-]{0,2}\s*(\(\s*1\s*\))").captures(after) {
+            return Some((true, printed + first.get(1).unwrap().start()));
+        }
+    }
+    let mark = cached_regex!(MARK, "^(\\S{1,4}?)[.,]\\s+[\\p{Lu}\"\u{201c}\u{2018}(]").captures(rest)?;
+    let (body, wanted): (Vec<char>, Vec<char>) = (mark[1].chars().collect(), digits.chars().collect());
+    if body.len() != wanted.len()
+        || body.len() < 2
+        || !body.iter().any(char::is_ascii_digit)
+        || body.iter().any(|c| "\"\u{201c}\u{201d}\u{2018}\u{2019}'\u{ab}\u{bb}()[]".contains(*c))
+    {
+        return None;
+    }
+    let like = |c: char| match c {
+        'I' | 'l' | 'i' | '|' | '!' => '1',
+        'O' | 'o' | 'Q' | 'D' => '0',
+        'S' | 's' => '5',
+        'B' => '8',
+        'G' | 'b' => '6',
+        'Z' | 'z' => '2',
+        'g' | 'q' => '9',
+        other => other,
+    };
+    let read = body.iter().zip(&wanted).filter(|(c, digit)| like(**c) == **digit).count();
+    let last = mark.get(0).unwrap().as_str().chars().next_back().map_or(0, char::len_utf8);
+    (body.len() - read <= 1 && read >= 1).then_some((false, lead + mark.get(0).unwrap().end() - last))
+}
+
+fn loose_opens_on(value: &str, digits: &str) -> Option<(bool, usize)> {
+    let lead = cached_regex!(LOOSE_STRAY, "^(?:[^\\p{L}\\p{N}\\s(\"\u{201c}\u{201d}\u{2018}\u{2019}'\u{ab}\u{bb}/]\\s*){0,2}")
+        .find(value)
+        .map_or(0, |found| found.end());
+    let rest = &value[lead..];
+    if let Some(after) = rest.strip_prefix(digits).filter(|after| !after.starts_with(|c: char| c.is_ascii_digit())) {
+        if let Some(tail) = cached_regex!(LOOSE_TAIL, r"^([.,:\-\u{2014}]*)(?:\s+|$)").captures(after).filter(|_| !after.starts_with(".")
+            || !after[1..].starts_with(|c: char| c.is_ascii_digit()))
+        {
+            let text = &after[tail.get(0).unwrap().end()..];
+            // (A folio "- 12 -" has only a dash after its number.)
+            let folio = !text.is_empty() && text.chars().all(|c| matches!(c, '-' | '\u{2013}' | '\u{2014}' | ' '));
+            if !text.starts_with(char::is_lowercase) && !folio && (!text.is_empty() || !tail[1].is_empty()) {
+                return Some((true, lead + digits.len() + tail.get(0).unwrap().end()));
+            }
+        }
+    }
+    // (The number printed after a margin note's words joined onto its line, one to five words with no figure and no
+    // quotation mark: "Appointment : 127. In", "Proof  of  service  46  For", "the Council | (42.".)
+    if !value.starts_with(|c: char| c.is_ascii_digit()) {
+        let words = value.split_whitespace().take(6).collect::<Vec<_>>();
+        for (at, word) in words.iter().enumerate().skip(1) {
+            let token = word.trim_start_matches(['(', '|', ':']);
+            let before = &words[..at];
+            if before.iter().any(|w| w.chars().any(|c| c.is_ascii_digit() || "\"\u{201c}\u{201d}\u{2018}\u{2019}'".contains(c))) {
+                break;
+            }
+            let Some(after) = token.strip_prefix(digits).filter(|after| !after.starts_with(|c: char| c.is_ascii_digit())) else { continue };
+            let place = value.find(word).unwrap_or(0) + (word.len() - token.len()) + digits.len();
+            let rest = &value[place..];
+            let tail = cached_regex!(INLINE_TAIL, r"^(?:[.,]+\s*|\s*\(\s*1\s*\)\s*|\s{2,})").find(rest).map(|found| found.end());
+            if let Some(end) = tail.filter(|_| !after.is_empty() || rest.starts_with("  ")) {
+                if rest[end..].starts_with(|c: char| c.is_uppercase() || matches!(c, '"' | '\u{201c}' | '(')) {
+                    // (Its words open at its subsection's "(1)" where one follows it, so that marker is read.)
+                    let open = rest[..end].find('(').unwrap_or(end);
+                    return Some((false, place + open));
+                }
+            }
+        }
+    }
+    let mark = cached_regex!(LOOSE_MARK, r"^(\S{1,4}?)[.,:]+(?:\s+|$)").captures(rest)?;
+    let words = &rest[mark.get(0).unwrap().end()..];
+    if words.starts_with(char::is_lowercase) {
+        return None;
+    }
+    let like = |c: char| match c {
+        'I' | 'l' | 'i' | '|' | '!' | 't' | 'f' | 'T' | 'E' | '£' => Some('1'),
+        'O' | 'o' | 'Q' | 'D' | 'C' | 'c' => Some('0'),
+        'S' | 's' | '$' => Some('5'),
+        'B' | '&' | '%' => Some('8'),
+        'G' | 'b' | '@' => Some('6'),
+        'Z' | 'z' => Some('2'),
+        'g' | 'q' => Some('9'),
+        'A' => Some('4'),
+        c if c.is_ascii_digit() => Some(c),
+        _ => None,
+    };
+    let (body, wanted): (Vec<char>, Vec<char>) = (mark[1].chars().collect(), digits.chars().collect());
+    if body.len() != wanted.len() || body.len() < 2 || body.iter().any(|c| like(*c).is_none()) {
+        return None;
+    }
+    let read = body.iter().zip(&wanted).filter(|(c, digit)| like(**c) == Some(**digit)).count();
+    let off = body.len() - read;
+    (read >= 1 && (off <= 1 || body.len() >= 3 && off <= 2)).then_some((false, lead + mark.get(0).unwrap().end()))
+}
+
 pub(crate) fn dotted_order<'a>(labels: impl Iterator<Item = &'a str>) -> Option<bool> {
     let mut dotted = labels.filter(|value| value.contains('.') && !value.contains('-'));
     let Some(mut prior) = dotted.next() else {

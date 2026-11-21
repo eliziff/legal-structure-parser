@@ -5,7 +5,7 @@
 
 use crate::{editorial_quote, footnote_propositions, grounded_prose_errors, marked_quote_spans, quotation_diff, quote_occurrences,
     verbatim_repair, BriefOccurrence, BriefUnit, QuotationDiff, QuoteContext, VisibleEvidenceText};
-use legal_structure::citations::{api, authorities, PinpointKind};
+use legal_citations::{api, authorities, PinpointKind};
 use legal_structure::javascript_whitespace;
 use regex::Regex;
 use serde::{Deserialize, Serialize};

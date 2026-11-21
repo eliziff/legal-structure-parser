@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use legal_citations::cues;
+use legal_citations_model::engine::cues;
 use legal_structure_model::ScalarText;
 use legal_structure_model::layout::NoteMode;
 use legal_structure_model::text::{is_note_symbol as is_symbol, MAX_SYMBOL_LABEL_LEN as MAX_SYMBOL_RUN};
