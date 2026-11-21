@@ -344,7 +344,7 @@ fn article_commentary(article: &Article) -> (Vec<Comment>, u64) {
     let (notes, ranges) = pairing.note_text(&article.text);
     // References resolve at the Safe tier, the most conservative: it refuses the links the other tiers risk.
     let citations = legal_citations::extract(&notes, &Options { notes: Some(ranges.clone()),
-        split_tier: Some(legal_citations::SplitTier::Safe), ..Options::default() });
+        ..Options::default() });
     // Each note's first citation of a case, as the full citation it is or refers to.
     let mut first: Vec<Option<(&Citation, &Citation)>> = vec![None; ranges.len()];
     for citation in &citations {
