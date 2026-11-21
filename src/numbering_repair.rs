@@ -16,6 +16,7 @@
 //! is supported from below by its count's start, and a line two runs read takes the number it reads
 //! as best, and none when they read it alike.
 
+pub use legal_structure_lines::digits::{DigitReading, misread_digits};
 use legal_structure_model::layout::{Line, LineZone};
 use legal_structure_model::NumberingMarker;
 use regex::Regex;
@@ -24,38 +25,6 @@ use std::sync::OnceLock;
 
 const X0_LOW: f64 = -0.5;
 const X0_HIGH: f64 = 1.0;
-
-/// Where a misread digit is read, which says how far a mark may stand for one: quote marks stand for "1" only in a note's
-/// label at a line's opening ("'2" for "12"), and the loose shapes ("t", "n", "A", "T", "?") only where an expected value
-/// confirms them (a note pairing's gap or residue).
-#[derive(Clone, Copy, Default)]
-pub struct DigitReading {
-    pub quotes: bool,
-    pub loose: bool,
-}
-
-/// The digits recognition may have printed `c` for: a digit, superscript or not, is itself; a glyph it confuses with a
-/// digit stands for each digit it may be (an "S" is a 5 or an 8); anything else stands for none.
-pub fn misread_digits(c: char, reading: DigitReading) -> Vec<char> {
-    if let Some(digit) = legal_structure_model::normalize_decimal_digit(c) {
-        return vec![digit];
-    }
-    match c {
-        'I' | 'l' | '|' | 'i' | '!' | 'í' => vec!['1'],
-        '\'' | '\u{2019}' | '`' if reading.quotes => vec!['1'],
-        'O' | 'o' | '\u{b0}' | 'º' | 'ð' | 'D' | 'Q' => vec!['0'],
-        'J' | 'j' => vec!['3'],
-        'S' | 's' => vec!['5', '8'],
-        'B' => vec!['8'],
-        'G' | 'b' => vec!['6'],
-        'Z' | 'z' => vec!['2'],
-        'g' | 'q' => vec!['9'],
-        't' if reading.loose => vec!['1'],
-        'A' if reading.loose => vec!['4'],
-        'T' | '?' | 'n' if reading.loose => vec!['7'],
-        _ => Vec::new(),
-    }
-}
 
 /// A document's lines in reading order, page by page, each with its zone.
 type Lines<'a> = [(&'a mut Line, LineZone)];
@@ -86,7 +55,7 @@ fn supported(entries: &[(usize, u32)], lines: usize, candidates: usize) -> Vec<(
 
 /// The longest run of `entries` whose values climb: a number misread as another ("[29]" for "[39]") stands in no gap's way
 /// and is itself a line of the gap it falls in, and numbers misread side by side leave the run's good ones their gap.
-pub(crate) fn climbing(entries: &[(usize, u32)]) -> Vec<(usize, u32)> {
+pub fn climbing(entries: &[(usize, u32)]) -> Vec<(usize, u32)> {
     let mut tails = Vec::<usize>::new();
     let mut before = vec![None; entries.len()];
     for at in 0..entries.len() {
@@ -322,9 +291,16 @@ fn misread_note_label(text: &str) -> Option<(usize, usize, Vec<Reading>)> {
 /// Restore the note labels recognition dropped digits of or misread within a run of them; returns
 /// how many lines it repaired.
 /// A laid-out document's note labels and paragraph numbers recognition dropped or misread, put back.
-pub fn repair_numbering(lines: &mut Lines<'_>) {
+/// `beside`: for a line in a column set beside its page's first (a scan of two facing pages, a two-column print), how
+/// far right of the first that column starts, by the line's id; a count runs down one column and on into the next.
+pub fn repair_numbering(lines: &mut Lines<'_>, beside: &HashMap<String, f64>) {
     repair_label_dropouts(lines);
-    repair_paragraph_numbers(lines);
+    repair_paragraph_numbers(lines, beside);
+}
+
+/// TEMP (remove before landing): whether LEGALPDF_LEVERS names `lever`, so one build reads both ways.
+fn lever(name: &str) -> bool {
+    legal_structure_model::lever(name)
 }
 
 pub fn repair_label_dropouts(lines: &mut Lines<'_>) -> usize {
@@ -467,7 +443,7 @@ fn readings(c: char, count: &str) -> Vec<char> {
 /// line's characters and the numerals its characters may stand for. The wrapping's own marks may be
 /// misread ("[" as "(" or "|", "]" as "1", "J" or ")", "." as ","), the closing mark may run into the
 /// numeral ("[11" for "[1]"), and one of the two marks of a bracket may be lost ("5]"), never both.
-fn misread_marker(text: &str, family: &Family) -> Option<(usize, usize, Vec<Reading>)> {
+fn misread_marker(text: &str, family: &Family, unknown: bool) -> Option<(usize, usize, Vec<Reading>)> {
     let (wrap, count) = family.0.split_once(':')?;
     let (opens, closes): (&str, &str) = match wrap {
         "[]" => ("[({|1lI", "]1lIJj|)}!"),
@@ -532,8 +508,14 @@ fn misread_marker(text: &str, family: &Family) -> Option<(usize, usize, Vec<Read
                 continue;
             }
             let mut numerals = vec![String::new()];
+            // (`unknown`, TEMP lever) A mark recognition printed for a digit it could not read ("6y." for "69.", "§5."
+            // for "55.") stands for one digit, whichever, where the marker keeps a digit that reads.
+            let stands = unknown && count.starts_with('1') && body.iter().any(char::is_ascii_digit);
             for c in body {
-                let choices = readings(*c, count);
+                let mut choices = readings(*c, count);
+                if choices.is_empty() && stands {
+                    choices = vec!['?'];
+                }
                 if choices.is_empty() {
                     numerals.clear();
                     break;
@@ -563,7 +545,7 @@ fn misread_marker(text: &str, family: &Family) -> Option<(usize, usize, Vec<Read
 
 /// Restore the paragraph and item numbers recognition misread within a run of them; returns how
 /// many lines it repaired.
-pub fn repair_paragraph_numbers(lines: &mut Lines<'_>) -> usize {
+pub fn repair_paragraph_numbers(lines: &mut Lines<'_>, beside: &HashMap<String, f64>) -> usize {
     // A line that can open a numbered paragraph: no running head or foot, no note.
     let order = print_order(lines, |line, zone| {
         !zone.edge() && !matches!(zone, LineZone::Note(_)) && !line.text.trim().is_empty()
@@ -584,7 +566,11 @@ pub fn repair_paragraph_numbers(lines: &mut Lines<'_>) -> usize {
         xs.sort_by(f64::total_cmp);
         (page, xs[xs.len() / 20])
     }).collect::<HashMap<_, _>>();
-    let left = |line: &Line| line.bbox[0] - edges.get(&line.page_index).copied().unwrap_or(0.0);
+    let left = |line: &Line| {
+        line.bbox[0] - edges.get(&line.page_index).copied().unwrap_or(0.0) - beside.get(line.id.as_str()).copied().unwrap_or(0.0)
+    };
+    // TEMP levers (remove before landing).
+    let (one_count, unknown_digit) = (lever("repair-one-count"), lever("repair-unknown-digit"));
     // Every marker the grammar reads opening a line, by its family.
     let mut by_family = HashMap::<Family, Vec<(usize, u32)>>::new();
     let mut last = HashMap::<&'static str, NumberingMarker>::new();
@@ -616,11 +602,54 @@ pub fn repair_paragraph_numbers(lines: &mut Lines<'_>) -> usize {
         .iter()
         .flat_map(|(family, found)| found.iter().map(move |(position, _)| (*position, *family)))
         .collect::<HashMap<_, _>>();
+    // TEMP lever "repair-local-count" (remove before landing): a marker that goes on from its own family's marker just
+    // before it ("(2)" after "(1)", a section's subsections) is read as printed, whatever longer run it falls inside;
+    // only a marker that breaks its own local count can be a dropout ("(42)" read as "(2)" after "(41)").
+    let local_count = lever("repair-local-count");
+    // (A section's first subsection printed inside its opener, "41.—(1)", "5(1)": the "(n)" family's marker there too.)
+    let mut embedded = HashMap::<Family, Vec<(usize, u32)>>::new();
+    if local_count {
+        let mut last_embedded = HashMap::<&'static str, NumberingMarker>::new();
+        for position in 0..order.len() {
+            let token = line(position).text.trim().split_whitespace().next().unwrap_or_default();
+            let Some(open) = token.find('(').filter(|&at| at > 0 && token[..at].trim_end_matches(['.', '—', '–', '-']).chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
+            else { continue };
+            let Some(close) = token[open..].find(')') else { continue };
+            let sub = &token[open..open + close + 1];
+            let wrap = wrap_of(sub);
+            if let Some(marker) = crate::candidates::numbering_marker(sub, last_embedded.get(wrap)) {
+                last_embedded.insert(wrap, marker.clone());
+                embedded.entry((marker.family, marker.prefix)).or_default().push((position, marker.ordinal));
+            }
+        }
+    }
+    let continues_locally = |family: &Family, position: usize| {
+        let entries = &by_family[family];
+        let at = entries.partition_point(|(other, _)| *other < position);
+        entries.get(at).filter(|(other, _)| *other == position).is_some_and(|&(_, ordinal)| {
+            // The marker just before it, of its family, read alone or inside an opener.
+            let alone = (at > 0).then(|| entries[at - 1]);
+            let inside = embedded.get(family).and_then(|inside| {
+                let k = inside.partition_point(|(other, _)| *other < position);
+                (k > 0).then(|| inside[k - 1])
+            });
+            let before = match (alone, inside) {
+                (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            before.is_some_and(|(at_line, value)| value + 1 == ordinal && position - at_line <= PARAGRAPH_WINDOW_LINES)
+        })
+    };
     let mut gaps = Vec::new();
     for (family, found) in &runs {
         let Some(&(first, first_value)) = found.first() else {
             continue;
         };
+        // A family most of whose markers do not climb keeps starting over (a statute's "(1)", "(2)" under each of its
+        // sections): it is no one count, and the lines between two markers that happen to climb are no dropouts of theirs.
+        if one_count && found.len() * 2 < by_family[*family].len() {
+            continue;
+        }
         // The gaps the run spans, each between two of its markers starting together; below the
         // run's first marker, from its count's start; and past a bracketed run's last, on to the numbers it would go on to.
         // Further from a run's start and past its end only a line that reads the very number carries it: a list stands there.
@@ -654,9 +683,10 @@ pub fn repair_paragraph_numbers(lines: &mut Lines<'_>) -> usize {
                     line(position).recognized()
                         && aligned(line(position), &neighbours, left)
                         && taken.get(&position).is_none_or(|other| other == family)
+                        && !(local_count && continues_locally(family, position))
                 })
                 .filter_map(|position| {
-                    let (start, end, readings) = misread_marker(&line(position).text, family)?;
+                    let (start, end, readings) = misread_marker(&line(position).text, family, unknown_digit)?;
                     Some(Candidate { position, start, end, readings })
                 })
                 .collect::<Vec<_>>();

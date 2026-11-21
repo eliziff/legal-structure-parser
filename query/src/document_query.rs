@@ -371,6 +371,8 @@ pub struct DocumentViewer<'a> {
 #[derive(Default)]
 pub struct DocumentQuery {
     coordinates: OnceLock<crate::text::ScalarCoordinates>,
+    /// The source text's, which node ranges index where the query text is a rendering.
+    source_coordinates: OnceLock<crate::text::ScalarCoordinates>,
     lines: OnceLock<Vec<[usize; 3]>>,
     blocks: OnceLock<Vec<usize>>,
     search: OnceLock<search::SearchIndex>,
@@ -383,6 +385,8 @@ pub struct DocumentQuery {
     /// The names the document's own statute citations give, where its reading already holds them (a store decision's,
     /// read when the citator read it): its text is then not read for citations again.
     cited_names: Option<Vec<String>>,
+    /// The document's provisions and their names, read once for every lookup of them.
+    provision_index: provisions::ProvisionIndex,
 }
 
 impl DocumentQuery {
@@ -422,13 +426,20 @@ impl DocumentQuery {
         self.blocks.get_or_init(|| projected_positions(document))
     }
 
-    fn text<'a>(&'a self, document: &'a DocumentStructure) -> ScalarText<'a> {
+    /// The document's query text, its coordinates read once.
+    pub fn text<'a>(&'a self, document: &'a DocumentStructure) -> ScalarText<'a> {
         let value = document.query_text();
         ScalarText::with_coordinates(
             value,
             self.coordinates
                 .get_or_init(|| crate::text::ScalarCoordinates::new(value)),
         )
+    }
+
+    /// The source text, which node ranges index (the query text may be its rendering).
+    fn source_text<'a>(&'a self, document: &'a DocumentStructure) -> ScalarText<'a> {
+        let value = document.text.as_str();
+        ScalarText::with_coordinates(value, self.source_coordinates.get_or_init(|| crate::text::ScalarCoordinates::new(value)))
     }
 
     fn lines(&self, text: &ScalarText<'_>) -> &[[usize; 3]] {
@@ -896,7 +907,13 @@ impl DocumentQuery {
         locator: &'a str,
     ) -> Cow<'a, str> {
         let exact = js_trim(locator);
-        if self.blocks(document, Some(kind)).any(|node| labelled(node, exact)) {
+        // (A section's place by the names the query reads once, case folded as `labelled` compares it.)
+        let labelled_exact = if kind == NodeKind::Section {
+            self.served_section_names(document).labelled.contains_key(&exact.to_lowercase())
+        } else {
+            self.blocks(document, Some(kind)).any(|node| labelled(node, exact))
+        };
+        if labelled_exact {
             return Cow::Borrowed(exact);
         }
         let normalized = normalize_document_locator(kind, locator);

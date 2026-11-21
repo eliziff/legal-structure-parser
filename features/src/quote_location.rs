@@ -74,6 +74,10 @@ struct Reader {
     whole_text: Option<std::sync::Arc<(ScalarCoordinates, ScalarCoordinates, String)>>,
     /// A long document's runs of letters and digits, where its anchor phrases are looked for.
     whole_runs: std::sync::OnceLock<Option<std::sync::Arc<TextRuns>>>,
+    /// The document's tokens as a window's key reads them, and for each anchor word how many of its first n tokens hold
+    /// it (`anchor_counts`): quotations share their anchor words.
+    whole_key_runs: Option<std::sync::Arc<Vec<String>>>,
+    whole_anchors: HashMap<(String, bool, bool), std::sync::Arc<Vec<usize>>>,
 }
 
 /// A long source's lower-cased words and the set of them.
@@ -600,7 +604,7 @@ struct Windows {
     key: String,
     /// For each of the key's anchor words (see exact_anchors), how many of the source's first n tokens could hold it;
     /// None where the key begins with "[", and every window is searched.
-    anchored: Option<Vec<Vec<usize>>>,
+    anchored: Option<Vec<std::sync::Arc<Vec<usize>>>>,
     /// The quotation's words and each source token's word as a bracketed suffix aligns them, where it has such a suffix.
     aligned: Option<(Vec<String>, Vec<Option<String>>)>,
     /// How often the quotation holds each of its distinct tokens, and which of them each source token is (u32::MAX: none).
@@ -608,24 +612,30 @@ struct Windows {
     slots: Vec<u32>,
 }
 
+/// Each token as a window's key reads it: lower-cased (ASCII is compared case aside), and the long s as a
+/// case-insensitive single word matches it.
+fn key_runs(source: &[String]) -> Vec<std::borrow::Cow<'_, str>> {
+    source.iter().map(|token| if token.is_ascii() { std::borrow::Cow::Borrowed(token.as_str()) }
+        else { token.to_lowercase().replace('\u{17f}', "s").into() }).collect()
+}
+
+/// How many of the first n tokens (`key_runs`) hold `anchor`, for each n.
+fn anchor_counts(runs: &[impl AsRef<str>], anchor: &Anchor) -> Vec<usize> {
+    let mut counts = Vec::with_capacity(runs.len() + 1);
+    counts.push(0);
+    for token in runs {
+        let holds = token.as_ref().split(|c: char| !is_word_char(c)).any(|run| anchor.fits(run));
+        counts.push(counts.last().unwrap() + usize::from(holds));
+    }
+    counts
+}
+
 impl Windows {
-    fn new(source: std::sync::Arc<Vec<String>>, quoted: &[String], key: String) -> Self {
+    /// `counts` gives an anchor's counts over `source` (`anchor_counts`): a document's are kept for every quotation.
+    fn new(source: std::sync::Arc<Vec<String>>, quoted: &[String], key: String,
+        mut counts: impl FnMut(&Anchor) -> std::sync::Arc<Vec<usize>>) -> Self {
         let core = strip_trailing(quoted);
-        let anchored = exact_anchors(&key).map(|anchors| {
-            // Each token as the window's key reads it: lower-cased (ASCII is compared case aside), and the long s as a
-            // case-insensitive single word matches it.
-            let runs = source.iter().map(|token| if token.is_ascii() { std::borrow::Cow::Borrowed(token.as_str()) }
-                else { token.to_lowercase().replace('\u{17f}', "s").into() }).collect::<Vec<_>>();
-            anchors.iter().map(|anchor| {
-                let mut counts = Vec::with_capacity(source.len() + 1);
-                counts.push(0);
-                for token in &runs {
-                    let holds = token.split(|c: char| !is_word_char(c)).any(|run| anchor.fits(run));
-                    counts.push(counts.last().unwrap() + usize::from(holds));
-                }
-                counts
-            }).collect()
-        });
+        let anchored = exact_anchors(&key).map(|anchors| anchors.iter().map(|anchor| counts(anchor)).collect());
         let aliases = alignment_aliases(&core);
         let aligned = (!aliases.is_empty()).then(|| (
             core.iter().filter(|token| wordlike(token)).map(|token| alignment_token(token, &aliases)).collect(),
@@ -840,7 +850,19 @@ impl Reader {
             }
         };
         let (mut best, mut best_at) = (0.0f64, 0usize);
-        let windows = Windows::new(source.clone(), &quoted, self.exact_key(q));
+        let key = self.exact_key(q);
+        let windows = if self.is_whole(text) {
+            let anchors = &mut self.whole_anchors;
+            let runs = &mut self.whole_key_runs;
+            Windows::new(source.clone(), &quoted, key, |anchor| anchors.entry((anchor.run.clone(), anchor.left, anchor.right))
+                .or_insert_with(|| {
+                    let runs = runs.get_or_insert_with(|| std::sync::Arc::new(key_runs(&source).into_iter().map(|run| run.into_owned()).collect()));
+                    std::sync::Arc::new(anchor_counts(runs, anchor))
+                }).clone())
+        } else {
+            let runs = std::cell::OnceCell::new();
+            Windows::new(source.clone(), &quoted, key, |anchor| std::sync::Arc::new(anchor_counts(runs.get_or_init(|| key_runs(&source)), anchor)))
+        };
         let mut i = 0;
         // A window can score no more than 1, so the first that does is the best.
         while i + quoted.len() <= source.len() && best < 1.0 {
@@ -1261,6 +1283,8 @@ struct Prepared {
     length: usize,
     key: String,
     lower: String,
+    /// The key with a bracketed initial collapsed ("[t]he" read "the"), where it begins with one.
+    collapsed: Option<String>,
     /// A long source's tokens are read only where a quotation's bracketed suffix is looked for in them.
     tokens: std::sync::OnceLock<std::sync::Arc<Vec<String>>>,
     counts: HashMap<String, usize>,
@@ -1290,16 +1314,17 @@ impl Reader {
         let trimmed = js_trim(source);
         let key = self.exact_key(trimmed);
         let lower = key.to_lowercase();
+        let collapsed = Some(collapse_initial_case(&key)).filter(|collapsed| *collapsed != key);
         let length = utf16_len(trimmed);
         if length > LONG_SOURCE_CHARS {
-            return Prepared { length, lower, key, tokens: Default::default(), counts: HashMap::new(),
+            return Prepared { length, lower, key, collapsed, tokens: Default::default(), counts: HashMap::new(),
                 words: Some(self.long_words(trimmed)), text: trimmed.to_owned() };
         }
         let tokens = self.tokens(trimmed);
         let mut counts = HashMap::new();
         for token in tokens.iter() { *counts.entry(token.clone()).or_default() += 1; }
         let words = (tokens.len() > LONG_SOURCE_TOKENS).then(|| self.long_words(trimmed));
-        Prepared { length, lower, key, tokens: tokens.into(), counts, words, text: trimmed.to_owned() }
+        Prepared { length, lower, key, collapsed, tokens: tokens.into(), counts, words, text: trimmed.to_owned() }
     }
     fn is_whole(&self, text: &str) -> bool {
         self.whole == Some((text.as_ptr() as usize, text.len()))
@@ -1339,9 +1364,10 @@ fn prepared_exact(quoted: &Quoted, source: &Prepared) -> bool {
         else if quoted.single { find_exact(&quoted.key, &source.key).is_some() }
         else { source.lower.contains(quoted.needle.as_str()) };
     if found { return true; }
-    let (q, s) = (collapse_initial_case(&quoted.key), collapse_initial_case(&source.key));
-    (q != quoted.key || s != source.key) && find_exact(&q, &s).is_some()
+    let q = collapse_initial_case(&quoted.key);
+    (q != quoted.key || source.collapsed.is_some()) && find_exact(&q, source.collapsed.as_deref().unwrap_or(&source.key)).is_some()
 }
+
 
 struct Resolution {
     location: &'static str,
@@ -1441,6 +1467,10 @@ impl<'a> Located<'a> {
     }
 
     fn scored(&mut self, quote: &str, candidates: &[Candidate], ranges: &[Block<'a>]) -> Vec<(f64, Candidate)> {
+        self.scored_in(quote, candidates, ranges)
+    }
+
+    fn scored_in(&mut self, quote: &str, candidates: &[Candidate], ranges: &[Block<'a>]) -> Vec<(f64, Candidate)> {
         let mut out = Vec::new();
         let quoted = self.reader.quoted(quote);
         for &candidate in candidates {

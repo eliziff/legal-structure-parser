@@ -8,6 +8,14 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
+/// TEMP (remove before landing, with the levers): whether LEGALPDF_LEVERS names the lever `name`, so one build reads both
+/// ways. The variable is read once a process: a check made on every line costs nothing.
+pub fn lever(name: &str) -> bool {
+    static LEVERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LEVERS.get_or_init(|| std::env::var("LEGALPDF_LEVERS").map(|on| on.split(',').map(str::to_owned).collect()).unwrap_or_default())
+        .iter().any(|lever| lever == name)
+}
+
 /// The SHA-256 of a value's JSON, in hex, written straight into the digest: the key every cache of the stack uses.
 pub fn serialization_sha256(value: &impl Serialize) -> String {
     json_sha256(value).expect("a value of the model serializes")

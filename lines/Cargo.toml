@@ -1,0 +1,12 @@
+[package]
+name = "legal-structure-lines"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "What a legal document's printed line reads as: a judgment's signature or date line, a transcript's speaker, a quotation's editorial line, a statute's marginal note, the citations a line holds"
+
+[dependencies]
+legal-structure-model = { path = "../model" }
+# The citation engine read through its model: the engine itself is linked by the programs that run it.
+legal-citations-model = { path = "../../common-law-cite/crates/legal-citations-model" }
+regex = "1.11"

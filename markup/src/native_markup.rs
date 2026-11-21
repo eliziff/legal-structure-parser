@@ -1,0 +1,1854 @@
+use legal_structure_model::text::{
+    javascript_whitespace, normalize_javascript_whitespace, trim_javascript_whitespace as trim_js,
+};
+use legal_structure::{
+    utf16_len, CitedAuthority, Derivation, DetectionProfile,
+    DocumentStructure, EngineError, Exclusion, MarkupAncestor,
+    MarkupElement, NodeKind, ScalarRange, ScalarText,
+    Scope, ScopeKind, StructureNode,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+#[cfg(feature = "courtlistener")]
+mod courtlistener;
+#[cfg(feature = "courtlistener")]
+pub(crate) mod titles;
+#[cfg(feature = "courtlistener")]
+pub(crate) mod printed_pages;
+#[cfg(feature = "opinion")]
+pub(crate) use courtlistener::{answer_calls, plain_label};
+#[cfg(feature = "courtlistener")]
+pub(crate) use courtlistener::{cap_front_matter, declared_writing};
+
+const ORIGIN: &str = "provider-adapter";
+
+/// The providers whose readers are built in, each by the name its records give: one not built in is no provider.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+pub(crate) enum DocumentProvider {
+    #[cfg(feature = "a2aj")]
+    #[serde(rename = "a2aj")]
+    A2aj,
+    #[cfg(feature = "courtlistener")]
+    #[serde(rename = "courtlistener")]
+    CourtListener,
+    #[cfg(feature = "tna")]
+    #[serde(rename = "tna")]
+    Tna,
+    #[cfg(feature = "govinfo")]
+    #[serde(rename = "govinfo")]
+    GovInfo,
+    #[cfg(feature = "govuk-et")]
+    #[serde(rename = "govuk-et")]
+    GovUkEt,
+    #[cfg(feature = "hansard")]
+    #[serde(rename = "hansard")]
+    Hansard,
+    #[cfg(feature = "journal")]
+    #[serde(rename = "journal")]
+    Journal,
+}
+
+impl DocumentProvider {
+    fn as_str(self) -> &'static str {
+        match self {
+            #[cfg(feature = "a2aj")]
+            Self::A2aj => "a2aj",
+            #[cfg(feature = "courtlistener")]
+            Self::CourtListener => "courtlistener",
+            #[cfg(feature = "tna")]
+            Self::Tna => "tna",
+            #[cfg(feature = "govinfo")]
+            Self::GovInfo => "govinfo",
+            #[cfg(feature = "govuk-et")]
+            Self::GovUkEt => "govuk-et",
+            #[cfg(feature = "hansard")]
+            Self::Hansard => "hansard",
+            #[cfg(feature = "journal")]
+            Self::Journal => "journal",
+        }
+    }
+
+    /// CourtListener's renditions, read with its own conventions where its reader is built in.
+    fn is_courtlistener(self) -> bool {
+        #[cfg(feature = "courtlistener")]
+        return matches!(self, Self::CourtListener);
+        #[cfg(not(feature = "courtlistener"))]
+        false
+    }
+
+    fn is_tna(self) -> bool {
+        #[cfg(feature = "tna")]
+        return matches!(self, Self::Tna);
+        #[cfg(not(feature = "tna"))]
+        false
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+enum MarkupSerialization {
+    #[default]
+    HtmlSource,
+    BrowserHtml,
+    XmlSource,
+}
+
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[cfg_attr(feature = "binding-types", ts(optional_fields = nullable))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NativeMarkupScope {
+    kind: ScopeKind,
+    excerpt_of: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "binding-types", ts(as = "Option<MarkupSerialization>", optional))]
+    markup_serialization: MarkupSerialization,
+}
+
+fn default_scope() -> NativeMarkupScope {
+    NativeMarkupScope {
+        kind: ScopeKind::Complete,
+        excerpt_of: None,
+        markup_serialization: MarkupSerialization::HtmlSource,
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[cfg_attr(feature = "binding-types", ts(optional_fields = nullable))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NativeMarkupInput {
+    provider: DocumentProvider,
+    id: String,
+    url: Option<String>,
+    text: String,
+    markup: Option<String>,
+    citation: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "binding-types", ts(as = "Option<Vec<String>>", optional))]
+    page_citations: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "binding-types", ts(as = "Option<Vec<MarkupAncestor>>", optional))]
+    markup_ancestors: Vec<MarkupAncestor>,
+    #[serde(default = "default_scope")]
+    #[cfg_attr(feature = "binding-types", ts(as = "Option<NativeMarkupScope>", optional))]
+    scope: NativeMarkupScope,
+}
+
+impl NativeMarkupInput {
+    /// A provider's record of one document: its text and its markup, nothing else known of it.
+    #[cfg(feature = "opinion")]
+    pub(crate) fn of(provider: DocumentProvider, id: &str, text: String, markup: String) -> Self {
+        Self {
+            provider,
+            id: id.to_owned(),
+            url: None,
+            text,
+            markup: Some(markup),
+            citation: None,
+            page_citations: Vec::new(),
+            markup_ancestors: Vec::new(),
+            scope: default_scope(),
+        }
+    }
+
+    /// A publisher's record of one document (`provider` by its records' name; none for a reader not built in): its id,
+    /// page, text and markup, its citation, and whether it is an excerpt of the document `id` names.
+    pub fn published(provider: &str, id: &str, url: &str, text: String, markup: Option<String>, citation: Option<String>,
+        excerpt: bool) -> Option<Self> {
+        let provider = serde_json::from_value(serde_json::Value::String(provider.to_owned())).ok()?;
+        let scope = NativeMarkupScope { kind: if excerpt { ScopeKind::Excerpt } else { ScopeKind::Complete },
+            excerpt_of: excerpt.then(|| id.to_owned()), markup_serialization: MarkupSerialization::HtmlSource };
+        Some(Self { provider, id: id.to_owned(), url: Some(url.to_owned()), text, markup, citation,
+            page_citations: Vec::new(), markup_ancestors: Vec::new(), scope })
+    }
+}
+
+/// A node of a block the markup declares, as the reader opens it: its kind, label (none where empty) and anchor, its
+/// range in the rendered text's UTF-16; the reader sets its markup on it.
+fn markup_node(kind: NodeKind, label: String, anchor: Option<String>) -> StructureNode {
+    let mut node = StructureNode::new(String::new(), kind, ScalarRange { start: 0, end: 0 }, ORIGIN, Derivation::Native, None);
+    node.label = (!label.is_empty()).then_some(label);
+    node.anchor = anchor;
+    node
+}
+
+/// A node of the block an element declares: the element's anchor, start, attributes, tag and range on it.
+fn element_node(kind: NodeKind, label: String, element: &MarkupElement) -> StructureNode {
+    let mut node = markup_node(kind, label, element.attributes.get("id").filter(|id| !id.is_empty()).cloned());
+    node.markup_start = Some(element.markup_start);
+    node.markup_attributes = element.attributes.clone();
+    node.markup_tag = Some(element.tag.clone());
+    node.range = element.range;
+    node
+}
+
+#[derive(Clone)]
+struct OpenRange {
+    tag: String,
+    depth: usize,
+    start: usize,
+}
+
+/// A star page whose label its text, still to come, prints.
+struct TextPage {
+    page: StructureNode,
+    /// Where its span stands among the open tags: the page waits for its number until that span closes.
+    depth: usize,
+    citation_index: Option<usize>,
+    page_scheme: Option<String>,
+}
+
+#[derive(Default)]
+struct RenderedMarkup {
+    text: String,
+    blocks: Vec<StructureNode>,
+    recovered_body_blocks: Vec<StructureNode>,
+    elements: Vec<MarkupElement>,
+    matched_role_starts: HashSet<usize>,
+    exclusions: Vec<ScalarRange>,
+    cited_authorities: Vec<CitedAuthority>,
+    note_references: Vec<(String, ScalarRange)>,
+    source_hash: Option<String>,
+    harvard_casebody: bool,
+}
+
+fn contains_ascii_word(value: &str, word: &str, insensitive: bool) -> bool {
+    let value = value.as_bytes();
+    let word = word.as_bytes();
+    if word.len() > value.len() {
+        return false;
+    }
+    (0..=value.len().saturating_sub(word.len())).any(|start| {
+        let found = &value[start..start + word.len()];
+        if !(if insensitive {
+            found.eq_ignore_ascii_case(word)
+        } else {
+            found == word
+        }) {
+            return false;
+        }
+        let ascii_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        value
+            .get(start.wrapping_sub(1))
+            .is_none_or(|byte| !ascii_word(*byte))
+            && value
+                .get(start + found.len())
+                .is_none_or(|byte| !ascii_word(*byte))
+    })
+}
+
+type Attributes<'a> = Vec<(&'a str, Cow<'a, str>)>;
+
+/// Markup's text with its character entities read: the XML five, a space, curly single quotes and numbered characters.
+pub fn decode_entities(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    static ENTITIES: OnceLock<Regex> = OnceLock::new();
+    ENTITIES
+        .get_or_init(|| Regex::new(r"(?i)&(?:nbsp|amp|lt|gt|quot|apos|[lr]squo|#\d+|#x[0-9a-f]+);").unwrap())
+        .replace_all(value, |capture: &regex::Captures<'_>| {
+            let body = &capture[0][1..capture[0].len() - 1];
+            let character = match body.to_ascii_lowercase().as_str() {
+                "nbsp" => Some('\u{a0}'),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "lsquo" => Some('\u{2018}'),
+                "rsquo" => Some('\u{2019}'),
+                _ => body
+                    .strip_prefix("#x")
+                    .or_else(|| body.strip_prefix("#X"))
+                    .map(|digits| (digits, 16))
+                    .or_else(|| body.strip_prefix('#').map(|digits| (digits, 10)))
+                    .and_then(|(digits, radix)| u32::from_str_radix(digits, radix).ok())
+                    .and_then(char::from_u32),
+            };
+            character.map_or_else(|| capture[0].to_owned(), |value| value.to_string())
+        })
+}
+
+fn parse_attributes<'a>(raw: &'a str, attributes: &mut Attributes<'a>) {
+    attributes.clear();
+    let mut at = 0;
+    while at < raw.len() {
+        while at < raw.len() {
+            let character = raw[at..].chars().next().unwrap();
+            if !javascript_whitespace(character) {
+                break;
+            }
+            at += character.len_utf8();
+        }
+        if at == raw.len() {
+            break;
+        }
+        let name_start = at;
+        while at < raw.len() {
+            let character = raw[at..].chars().next().unwrap();
+            if javascript_whitespace(character) || matches!(character, '=' | '"' | '\'' | '<' | '>')
+            {
+                break;
+            }
+            at += character.len_utf8();
+        }
+        if at == name_start {
+            at += raw[at..].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        let name = &raw[name_start..at];
+        while at < raw.len() && raw[at..].chars().next().is_some_and(javascript_whitespace) {
+            at += raw[at..].chars().next().unwrap().len_utf8();
+        }
+        if raw.as_bytes().get(at) != Some(&b'=') {
+            attributes.push((name, Cow::Borrowed("")));
+            continue;
+        }
+        at += 1;
+        while at < raw.len() && raw[at..].chars().next().is_some_and(javascript_whitespace) {
+            at += raw[at..].chars().next().unwrap().len_utf8();
+        }
+        let Some(first) = raw[at..].chars().next() else {
+            attributes.push((name, Cow::Borrowed("")));
+            break;
+        };
+        let (start, end) = if matches!(first, '"' | '\'') {
+            at += first.len_utf8();
+            let start = at;
+            while at < raw.len() && raw[at..].chars().next() != Some(first) {
+                at += raw[at..].chars().next().unwrap().len_utf8();
+            }
+            let end = at;
+            if at < raw.len() {
+                at += first.len_utf8();
+            }
+            (start, end)
+        } else {
+            let start = at;
+            while at < raw.len() {
+                let character = raw[at..].chars().next().unwrap();
+                if javascript_whitespace(character)
+                    || matches!(character, '"' | '\'' | '=' | '<' | '>')
+                {
+                    break;
+                }
+                at += character.len_utf8();
+            }
+            (start, at)
+        };
+        let value = decode_entities(&raw[start..end]);
+        attributes.push((name, value));
+    }
+}
+
+fn attribute<'a>(attributes: &'a Attributes<'_>, name: &str) -> &'a str {
+    attributes
+        .iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .map(|(_, value)| trim_js(value))
+        .unwrap_or_default()
+}
+
+/// An element's ancestors by index, nearest first.
+fn ancestors(elements: &[MarkupElement], index: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(elements[index].parent, |&at| elements[at].parent)
+}
+
+/// The element whose source starts at `markup_start`.
+pub(crate) fn element_at(elements: &[MarkupElement], markup_start: usize) -> Option<usize> {
+    elements.binary_search_by_key(&markup_start, |element| element.markup_start).ok()
+}
+
+/// A label printed as a number: one to five digits.
+pub(crate) fn short_number(value: &str) -> bool {
+    (1..=5).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+
+fn has_class(attributes: &Attributes<'_>, class: &str) -> bool {
+    attribute(attributes, "class").split_ascii_whitespace().any(|value| value == class)
+}
+
+/// The first of `names` the element sets to something.
+fn first_attribute<'a>(attributes: &'a Attributes<'_>, names: &[&str]) -> &'a str {
+    names.iter().map(|name| attribute(attributes, name)).find(|value| !value.is_empty()).unwrap_or_default()
+}
+
+fn clean_section_id(raw: &str) -> String {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    static NAMED: OnceLock<Regex> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        Regex::new(r"(?i)^(?:section|sec|article|part|chapter|subsection|level|lvl)[_-]*").unwrap()
+    });
+    let named = NAMED
+        .get_or_init(|| Regex::new(r"(?i)__(?:subsection|paragraph|subparagraph)[_-]*").unwrap());
+    let without_prefix = prefix.replace(raw, "");
+    let value = named.replace_all(&without_prefix, "(");
+    let mut result = String::with_capacity(value.len());
+    let mut at = 0;
+    while at < value.len() {
+        let rest = &value[at..];
+        let first = rest.chars().next().unwrap();
+        if matches!(first, '_' | '-') {
+            let after = &rest[first.len_utf8()..];
+            let length = after
+                .find(|value| matches!(value, '_' | '-'))
+                .unwrap_or(after.len());
+            let token = &after[..length];
+            let admissible = !token.is_empty()
+                && (token.bytes().all(|byte| byte.is_ascii_digit())
+                    || (token.len() == 1 && token.as_bytes()[0].is_ascii_alphabetic())
+                    || token.bytes().all(|byte| b"ivxlcdmIVXLCDM".contains(&byte)));
+            if admissible {
+                if !result.ends_with('(') {
+                    result.push('(');
+                }
+                result.push_str(token);
+                result.push(')');
+                at += first.len_utf8() + length;
+                continue;
+            }
+        }
+        if first != '(' || !result.ends_with('(') {
+            result.push(first);
+        }
+        at += first.len_utf8();
+    }
+    let open = result.matches('(').count();
+    let close = result.matches(')').count();
+    result.extend(std::iter::repeat(')').take(open.saturating_sub(close)));
+    result
+}
+
+fn page_value(raw: &str) -> String {
+    let without_stars = raw.trim_start_matches('*');
+    let mut value = if without_stars.len() == raw.len() {
+        raw
+    } else {
+        without_stars.trim_start_matches(javascript_whitespace)
+    };
+    let rest = value
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("page"))
+        .map(|_| &value[4..])
+        .or_else(|| {
+            value
+                .get(..2)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("p."))
+                .map(|_| &value[2..])
+        });
+    if let Some(rest) = rest {
+        if rest.chars().next().is_some_and(javascript_whitespace) {
+            value = rest.trim_start_matches(javascript_whitespace);
+        }
+    }
+    trim_js(value).to_owned()
+}
+
+fn page_identity(
+    raw: &str,
+    attributes: &Attributes<'_>,
+    anchor: Option<String>,
+    page_citations: &[String],
+) -> Option<StructureNode> {
+    let page_label = page_value(raw);
+    let label = page_label_of(&page_label)?;
+    let (citation_index, page_scheme) = page_citation_identity(attributes);
+    let mut page = markup_node(NodeKind::Page, label, anchor);
+    page.aliases = page_aliases(&page_label, citation_index, page_citations, page_scheme.as_deref());
+    page.series = page_series(citation_index, page_scheme.as_deref());
+    Some(page)
+}
+
+/// A page's label as its mark prints it (`page_value`'s reading of the mark), where it prints a digit: a number of up to
+/// five digits as a number ("0412" is 412), any other label as printed, its spaces out ("123a", "S-12", "xii 4" as "xii4").
+fn page_label_of(printed: &str) -> Option<String> {
+    if !printed.bytes().any(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(if short_number(printed) {
+        printed.parse::<u32>().ok()?.to_string()
+    } else {
+        printed.chars().filter(|value| !javascript_whitespace(*value)).collect()
+    })
+}
+
+/// The numbering a page mark's attributes name: the case's n-th citation's (`reporter-n`), a vendor's page scheme; none where
+/// they name none.
+fn page_series(citation_index: Option<usize>, page_scheme: Option<&str>) -> String {
+    citation_index.map_or_else(|| page_scheme.unwrap_or_default().to_owned(), |index| format!("reporter-{index}"))
+}
+
+fn page_citation_identity(attributes: &Attributes<'_>) -> (Option<usize>, Option<String>) {
+    let citation_index = ["citation-index", "data-citation-index"]
+        .into_iter()
+        .find_map(|name| attribute(attributes, name).parse::<usize>().ok())
+        .filter(|value| *value != 0);
+    (
+        citation_index,
+        (!attribute(attributes, "pagescheme").is_empty())
+            .then(|| attribute(attributes, "pagescheme").to_owned()),
+    )
+}
+
+fn numbered_id(id: &str) -> Option<String> {
+    static STANDARD: OnceLock<Regex> = OnceLock::new();
+    static NOTE: OnceLock<Regex> = OnceLock::new();
+    static FTN: OnceLock<Regex> = OnceLock::new();
+    STANDARD
+        .get_or_init(|| Regex::new(r"(?i)^(?:fn|footnote)[_-]?(\d{1,5})(?:[-_]+\d+)*$").unwrap())
+        .captures(id)
+        .or_else(|| {
+            NOTE.get_or_init(|| {
+                Regex::new(r"(?i)^fn_(?:fn|fnote|refnote)(\d{1,5})(?:_\d+)*$").unwrap()
+            })
+            .captures(id)
+        })
+        .or_else(|| {
+            FTN.get_or_init(|| Regex::new(r"(?i)^ftn(\d{1,5})$").unwrap())
+                .captures(id)
+        })
+        .map(|capture| capture[1].to_owned())
+}
+
+fn footnote_identity(raw: &str, id: &str, anchor: Option<String>) -> Option<StructureNode> {
+    static NUMBERED: OnceLock<Regex> = OnceLock::new();
+    let marker = trim_js(raw);
+    let numbered = NUMBERED
+        .get_or_init(|| Regex::new(r"^(?:\[(\d{1,5})\]|\((\d{1,5})\)|(\d{1,5}))$").unwrap())
+        .captures(marker)
+        .and_then(|capture| {
+            (1..=3).find_map(|index| capture.get(index).map(|value| value.as_str().to_owned()))
+        });
+    if let Some(number) = numbered.or_else(|| marker.is_empty().then(|| numbered_id(id)).flatten())
+    {
+        let mut note = markup_node(NodeKind::Footnote, format!("{}", number.parse::<u32>().ok()?), anchor);
+        note.aliases = (marker != number && !marker.is_empty())
+            .then(|| vec![marker.to_owned(), format!("footnote {marker}")]);
+        return Some(note);
+    }
+    let compact = id
+        .chars()
+        .filter(|value| !javascript_whitespace(*value))
+        .collect::<String>();
+    let compact_lower = compact.to_ascii_lowercase();
+    let id_symbol = compact_lower.strip_prefix("fn").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_some_and(|value| matches!(value, '-' | '*' | '†' | '['))
+    });
+    let symbol = if !marker.is_empty() {
+        marker
+    } else if id_symbol {
+        compact.as_str()
+    } else {
+        return None;
+    };
+    let label = if symbol.as_bytes().get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"fn")) { &symbol[2..] } else { symbol }.to_owned();
+    let mut note = markup_node(NodeKind::Footnote, label, anchor);
+    note.aliases = (!marker.is_empty()).then(|| vec![marker.to_owned(), format!("footnote {marker}")]);
+    Some(note)
+}
+
+fn native_identity(
+    provider: DocumentProvider,
+    tag: &str,
+    attributes: &Attributes<'_>,
+    courtlistener_footnote: bool,
+    page_citations: &[String],
+) -> Option<StructureNode> {
+    let id = first_attribute(attributes, &["eid", "id", "name"]);
+    let anchor = (!id.is_empty()).then(|| id.to_owned());
+    // An id that is a number after "p": a page's ("p412") or a counted block's.
+    let p_number = || {
+        static P_NUMBER: OnceLock<Regex> = OnceLock::new();
+        P_NUMBER.get_or_init(|| Regex::new(r"(?i)^p(\d{1,5})$").unwrap()).captures(id).map(|capture| capture.get(1).unwrap().as_str())
+    };
+    if tag == "a" && provider.is_courtlistener() {
+        if contains_ascii_word(attribute(attributes, "class"), "page-label", false) {
+            let preferred = attribute(attributes, "data-label");
+            let label = if preferred.is_empty() { p_number().unwrap_or_default() } else { preferred };
+            return page_identity(label, attributes, anchor, page_citations);
+        }
+        return None;
+    }
+    if provider.is_courtlistener() {
+        if tag == "span" && contains_ascii_word(attribute(attributes, "class"), "star-pagination", false) {
+            return page_identity(first_attribute(attributes, &["label", "data-label"]), attributes, anchor, page_citations);
+        }
+        if courtlistener_footnote {
+            let raw = first_attribute(attributes, &["data-label", "label", "n"]);
+            return Some(
+                footnote_identity(raw, id, anchor.clone())
+                    .unwrap_or_else(|| markup_node(NodeKind::Footnote, String::new(), anchor)),
+            );
+        }
+    }
+    if tag == "page-number" {
+        static PAGE_ID: OnceLock<Regex> = OnceLock::new();
+        let preferred = first_attribute(attributes, &["label", "page"]);
+        let raw = if preferred.is_empty() {
+            PAGE_ID
+                .get_or_init(|| Regex::new(r"(?i)(?:page|p)[_-]?(\d{1,5})$").unwrap())
+                .captures(id)
+                .map_or("", |capture| capture.get(1).unwrap().as_str())
+        } else {
+            preferred
+        };
+        return page_identity(raw, attributes, anchor, page_citations);
+    }
+    static PARAGRAPH: OnceLock<Regex> = OnceLock::new();
+    let paragraph = PARAGRAPH
+        .get_or_init(|| Regex::new(r"(?i)^(?:para(?:graph)?)[_-]?(\d{1,5})$").unwrap())
+        .captures(id)
+        .map(|capture| capture.get(1).unwrap().as_str())
+        .or_else(|| {
+            (provider.is_courtlistener() && tag == "div" && contains_ascii_word(attribute(attributes, "class"), "num", false))
+                .then(p_number)
+                .flatten()
+        });
+    if let Some(paragraph) = paragraph.filter(|_| provider.is_tna() || provider.is_courtlistener()) {
+        return Some(markup_node(NodeKind::Paragraph, format!("{}", paragraph.parse::<u32>().ok()?), anchor));
+    }
+    // Source positions identify unanchored structure without inventing browser IDs.
+    let source_kind = match tag {
+        "p" | "blockquote" | "author" | "judges" | "attorneys" => Some(NodeKind::Prose),
+        // CAP's own front-matter blocks, each with its source id, and any block its data-type names as one.
+        "syllabus" | "summary" | "parties" | "docketnumber" | "decisiondate" | "otherdate" | "court" | "history"
+        | "disposition" | "seealso" | "correction" | "arguments"
+            if !id.is_empty() =>
+        {
+            Some(NodeKind::Prose)
+        }
+        #[cfg(feature = "courtlistener")]
+        _ if !matches!(tag, "opinion" | "headnotes" | "casebody") && cap_front_matter(attribute(attributes, "data-type")).is_some_and(|field| field != "headnotes") => {
+            Some(NodeKind::Prose)
+        }
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "heading" | "h" => Some(NodeKind::Heading),
+        "opinion" | "headnotes" | "casebody" => Some(NodeKind::Section),
+        "div" if has_class(attributes, "co_headtext") => Some(NodeKind::Heading),
+        "div" if has_class(attributes, "co_paragraph") => Some(NodeKind::Prose),
+        "div" if has_class(attributes, "co_opinionBlock") || has_class(attributes, "co_section") => Some(NodeKind::Section),
+        "div" if id == "headmatter" => Some(NodeKind::Section),
+        "article" | "section" | "div" if ["opinion", "casebody", "head-matter"].iter().any(|class| has_class(attributes, class)) => {
+            Some(NodeKind::Section)
+        }
+        "ul" | "ol" | "li" => Some(NodeKind::List),
+        "table" => Some(NodeKind::Table),
+        "tr" => Some(NodeKind::Row),
+        "td" | "th" => Some(NodeKind::Cell),
+        _ => None,
+    };
+    if let Some(kind) = source_kind.filter(|_| provider.is_courtlistener())
+    {
+        return Some(markup_node(kind, id.to_owned(), anchor));
+    }
+    if matches!(
+        tag,
+        "article" | "chapter" | "level" | "part" | "section" | "subsection"
+    ) && !id.is_empty()
+    {
+        static SECTION: OnceLock<Regex> = OnceLock::new();
+        let section = clean_section_id(id);
+        if SECTION
+            .get_or_init(|| Regex::new(r"^\d{1,8}(?:[.-]\d{1,8}){0,3}(?:\([^)]+\))*$").unwrap())
+            .is_match(&section)
+        {
+            return Some(provision_node(section.to_string(), anchor));
+        }
+    }
+    static SECTION_ID: OnceLock<Regex> = OnceLock::new();
+    SECTION_ID
+        .get_or_init(|| {
+            Regex::new(r"(?i)^sec(\d{1,8}(?:[.-]\d{1,8}){0,3}(?:\([^)]+\))*)$").unwrap()
+        })
+        .captures(id)
+        .map(|capture| provision_node(capture[1].to_owned(), anchor))
+}
+
+/// A section the markup's element numbers ("s5", "sec5(2)"): labelled as numbered, its kind a section's.
+fn provision_node(label: String, anchor: Option<String>) -> StructureNode {
+    let mut node = markup_node(NodeKind::Section, label, anchor);
+    node.locator_kind = Some("section".to_owned());
+    node
+}
+
+fn citation_page_alias(citation: &str, label: &str) -> String {
+    let trimmed = citation.trim_end_matches(javascript_whitespace);
+    let start = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, value)| javascript_whitespace(*value))
+        .map_or(0, |(at, value)| at + value.len_utf8());
+    if start == trimmed.len() {
+        citation.to_owned()
+    } else {
+        format!("{}{label}", &citation[..start])
+    }
+}
+
+fn page_aliases(
+    label: &str,
+    citation_index: Option<usize>,
+    page_citations: &[String],
+    page_scheme: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut aliases = Vec::new();
+    if !short_number(label) {
+        aliases.push(label.to_owned());
+    }
+    if let Some(citation) = citation_index
+        .and_then(|index| index.checked_sub(1))
+        .and_then(|index| page_citations.get(index))
+    {
+        aliases.push(citation_page_alias(citation, label));
+    }
+    if let Some(page_scheme) = page_scheme {
+        aliases.push(format!("{page_scheme}, at *{label}"));
+    }
+    (!aliases.is_empty()).then_some(aliases)
+}
+
+fn leading_footnote_marker(value: &str) -> Option<&str> {
+    let end = if value.starts_with('[') {
+        let close = value.find(']')?;
+        (close <= 6 && value[1..close].bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(close + 1)?
+    } else if value.starts_with('(') {
+        let close = value.find(')')?;
+        (close <= 6 && value[1..close].bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(close + 1)?
+    } else if value
+        .chars()
+        .next()
+        .is_some_and(|value| matches!(value, '*' | '†'))
+    {
+        value
+            .char_indices()
+            .take_while(|(_, character)| matches!(character, '*' | '†'))
+            .last()
+            .map(|(at, character)| at + character.len_utf8())?
+    } else {
+        let end = value
+            .bytes()
+            .take(6)
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(value.len().min(6));
+        if end > 5 {
+            return None;
+        }
+        end
+    };
+    (end > 0
+        && value[..end].chars().count() <= 7
+        && value[end..]
+            .chars()
+            .next()
+            .is_none_or(javascript_whitespace))
+    .then(|| &value[..end])
+}
+
+fn break_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "article"
+            | "blockquote"
+            | "br"
+            | "chapter"
+            | "conclusion"
+            | "content"
+            | "decision"
+            | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "heading"
+            | "item"
+            | "level"
+            | "li"
+            | "opinion"
+            | "p"
+            | "paragraph"
+            | "part"
+            | "preface"
+            | "section"
+            | "subsection"
+            | "tr"
+    )
+}
+
+fn void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn parse_tag(raw: &str, closing: bool) -> Option<(String, &str)> {
+    let mut value = raw.strip_prefix('<')?;
+    value = value.trim_start_matches(javascript_whitespace);
+    if closing {
+        value = value
+            .strip_prefix('/')?
+            .trim_start_matches(javascript_whitespace);
+    } else if value
+        .chars()
+        .next()
+        .is_some_and(|value| matches!(value, '/' | '!'))
+    {
+        return None;
+    }
+    let end = value
+        .char_indices()
+        .take_while(|(_, character)| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | ':' | '-')
+        })
+        .last()
+        .map(|(at, character)| at + character.len_utf8())?;
+    let qualified = &value[..end];
+    let tag = qualified.rsplit(':').next()?.to_ascii_lowercase();
+    let attrs = value[end..].strip_suffix('>')?;
+    Some((tag, attrs))
+}
+
+fn markup_tag_end(markup: &str) -> Option<usize> {
+    let mut quote = None;
+    for (at, character) in markup.char_indices() {
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character == '>' {
+            return Some(at);
+        }
+    }
+    None
+}
+
+fn append_text(text: &mut String, position: &mut usize, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let separated = text.chars().next_back().is_some_and(|value| {
+        javascript_whitespace(value) || matches!(value, '(' | '[' | '{' | '/' | '-')
+    }) || value.chars().next().is_some_and(|value| {
+        javascript_whitespace(value)
+            || matches!(
+                value,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | '}' | ']' | '/' | '-'
+            )
+    });
+    if !text.is_empty() && !separated {
+        text.push(' ');
+        *position += 1;
+    }
+    *position += utf16_len(value);
+    text.push_str(value);
+}
+
+// Inline HTML boundaries do not themselves supply whitespace. Collapse source
+// whitespace across text nodes while retaining adjacent citation/page text.
+fn flush_inline_whitespace(text: &mut String, position: &mut usize, whitespace_pending: &mut bool) {
+    if *whitespace_pending
+        && !text.is_empty()
+        && !text.chars().next_back().is_some_and(javascript_whitespace)
+    {
+        text.push(' ');
+        *position += 1;
+    }
+    *whitespace_pending = false;
+}
+
+fn append_inline_text(
+    text: &mut String,
+    position: &mut usize,
+    value: &str,
+    whitespace_pending: &mut bool,
+) {
+    for character in value.chars() {
+        if javascript_whitespace(character) {
+            *whitespace_pending = true;
+        } else {
+            flush_inline_whitespace(text, position, whitespace_pending);
+            text.push(character);
+            *position += character.len_utf16();
+        }
+    }
+}
+
+fn append_preformatted_text(
+    text: &mut String,
+    position: &mut usize,
+    value: &str,
+    bounds: &mut Option<(usize, usize)>,
+) {
+    if value.is_empty() {
+        return;
+    }
+    let start = text.len();
+    text.push_str(value);
+    *position += utf16_len(value);
+    bounds.get_or_insert((start, 0)).1 = text.len();
+}
+
+fn append_break(text: &mut String, position: &mut usize) {
+    if text.is_empty() || text.ends_with('\n') {
+        return;
+    }
+    text.push('\n');
+    *position += 1;
+}
+
+fn normalized_text(text: String) -> String {
+    let mut result = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character == '\n' {
+            while result.ends_with(' ') || result.ends_with('\t') {
+                result.pop();
+            }
+            if !result.ends_with("\n\n") {
+                result.push(character);
+            }
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+fn observe_footnote_marker(open: &mut [StructureNode], text: &str, seen: &mut HashSet<usize>) {
+    let Some(note) = open
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.kind == NodeKind::Footnote)
+    else {
+        return;
+    };
+    let Some(start) = note.markup_start else {
+        return;
+    };
+    if note.label.is_none() && !trim_js(text).is_empty() && seen.insert(start) {
+        if let Some(identity) =
+            leading_footnote_marker(text).and_then(|marker| footnote_identity(marker, "", None))
+        {
+            note.label = identity.label;
+            note.aliases = identity.aliases;
+        }
+    }
+}
+
+fn render_markup_in_context<'a>(
+    provider: DocumentProvider,
+    markup: &'a str,
+    page_citations: &[String],
+    resource_org_context: bool,
+    markup_serialization: MarkupSerialization,
+) -> Result<RenderedMarkup, EngineError> {
+    let mut text = String::new();
+    let mut blocks = Vec::new();
+    let mut recovered_body_blocks = Vec::new();
+    let mut open = Vec::<StructureNode>::new();
+    let mut observed_note_markers = HashSet::new();
+    let mut tag_stack = Vec::<String>::new();
+    let mut elements = Vec::<MarkupElement>::new();
+    let mut element_stack = Vec::<usize>::new();
+    let mut declared_body_stack = Vec::<usize>::new();
+    let mut matched_role_starts = HashSet::new();
+    let mut resource_org_depths = Vec::<usize>::new();
+    let mut hidden_jumpback_depth = None::<usize>;
+    let mut open_excluded = Vec::<OpenRange>::new();
+    let mut exclusions = Vec::<ScalarRange>::new();
+    let mut open_cited_authorities = Vec::<(usize, CitedAuthority)>::new();
+    let mut cited_authorities = Vec::<CitedAuthority>::new();
+    let mut cited_authority_keys = HashSet::<String>::new();
+    let mut open_note_references = Vec::<(usize, String, usize)>::new();
+    let mut note_references = Vec::<(String, ScalarRange)>::new();
+    let mut text_page = None::<TextPage>;
+    let mut position = 0;
+    let mut inline_whitespace = false;
+    let mut pre_text_bounds = None::<(usize, usize)>;
+    let mut ignore_pre_linefeed = false;
+    let mut harvard_casebody = false;
+    // Each page's node as it opens, with the end and owner of the opinion it is printed in.
+    let mut page_starts = Vec::<(StructureNode, Option<(usize, String)>)>::new();
+    let mut attributes = Attributes::new();
+    let mut at = 0;
+    let mut recover_as_text = false;
+    while at < markup.len() {
+        if markup.as_bytes()[at] != b'<' || recover_as_text {
+            let search_start = at + usize::from(std::mem::take(&mut recover_as_text));
+            let end = markup[search_start..]
+                .find('<')
+                .map_or(markup.len(), |end| search_start + end);
+            let raw = &markup[at..end];
+            if hidden_jumpback_depth.is_some() {
+                at = end;
+                continue;
+            }
+            // HTML input preprocessing happens before character references;
+            // browser serialization has already undergone that parsing step.
+            let raw = if matches!(markup_serialization, MarkupSerialization::HtmlSource)
+                && raw.contains('\r')
+            {
+                Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+            } else {
+                Cow::Borrowed(raw)
+            };
+            let decoded = decode_entities(&raw);
+            let decoded = if std::mem::take(&mut ignore_pre_linefeed) {
+                decoded.strip_prefix('\n').unwrap_or(&decoded)
+            } else {
+                &decoded
+            };
+            for (_, authority) in &mut open_cited_authorities {
+                authority.citation.push_str(decoded);
+            }
+            let rendered = normalize_javascript_whitespace(decoded);
+            observe_footnote_marker(&mut open, &rendered, &mut observed_note_markers);
+            let label = page_value(&rendered);
+            if text_page.is_some() && label.bytes().any(|byte| byte.is_ascii_digit()) {
+                let TextPage { mut page, citation_index, page_scheme, .. } = text_page.take().unwrap();
+                page.label = page_label_of(&label);
+                page.aliases = page_aliases(&label, citation_index, page_citations, page_scheme.as_deref());
+                page_starts.push((page, None));
+            }
+            if provider.is_courtlistener() {
+                if tag_stack.iter().any(|tag| tag == "pre") {
+                    append_preformatted_text(
+                        &mut text,
+                        &mut position,
+                        decoded,
+                        &mut pre_text_bounds,
+                    );
+                } else {
+                    append_inline_text(&mut text, &mut position, decoded, &mut inline_whitespace);
+                }
+            } else {
+                append_text(&mut text, &mut position, &rendered);
+            }
+            at = end;
+            continue;
+        }
+        // Only the next token immediately after an HTML PRE start can lose a
+        // leading LF. An intervening comment or tag ends that convenience.
+        ignore_pre_linefeed = false;
+        if markup[at..].starts_with("<!--") {
+            if let Some(end) = markup[at + 4..].find("-->") {
+                at += 4 + end + 3;
+                continue;
+            }
+        }
+        if markup[at..].starts_with("<![CDATA[") {
+            if let Some(end) = markup[at + 9..].find("]]>") {
+                let value = &markup[at + 9..at + 9 + end];
+                if hidden_jumpback_depth.is_some() {
+                    at += 9 + end + 3;
+                    continue;
+                }
+                observe_footnote_marker(
+                    &mut open,
+                    &normalize_javascript_whitespace(value),
+                    &mut observed_note_markers,
+                );
+                if provider.is_courtlistener() {
+                    if tag_stack.iter().any(|tag| tag == "pre") {
+                        append_preformatted_text(
+                            &mut text,
+                            &mut position,
+                            value,
+                            &mut pre_text_bounds,
+                        );
+                    } else {
+                        append_inline_text(&mut text, &mut position, value, &mut inline_whitespace);
+                    }
+                } else {
+                    append_text(&mut text, &mut position, value);
+                }
+                at += 9 + end + 3;
+                continue;
+            }
+        }
+        let Some(relative_end) = markup_tag_end(&markup[at..]) else {
+            // An unterminated token remains literal source text.
+            recover_as_text = true;
+            continue;
+        };
+        let end = at + relative_end + 1;
+        let raw = &markup[at..end];
+        if let Some((tag, _)) = parse_tag(raw, true) {
+            let mut closing_source_start = None;
+            if let Some(depth) = tag_stack.iter().rposition(|value| value == &tag) {
+                if provider.is_courtlistener() {
+                    closing_source_start = element_stack
+                        .get(depth)
+                        .map(|index| elements[*index].markup_start);
+                    if matches!(
+                        tag.as_str(),
+                        "opinion"
+                            | "opinion_text"
+                            | "concurrence_text"
+                            | "dissent_text"
+                            | "appendix"
+                            | "correction"
+                            | "summary"
+                            | "syllabus"
+                            | "page_number"
+                            | "footnote_body"
+                            | "footnote_number"
+                            | "footnote_reference"
+                    ) || element_stack.get(depth).is_some_and(|index| {
+                        let element = &elements[*index];
+                        (tag == "p" && element.attributes.get("data-type").is_some_and(|role| role == "header"))
+                            || (tag == "div"
+                                && (courtlistener_ldml_note(element)
+                                    || element.classes().any(|class| {
+                                        matches!(class, "de-writing" | "co_opinionBlock" | "opinion" | "ldml-decision" | "ldml-opinion" | "ldml-notes")
+                                    })))
+                            || (matches!(tag.as_str(), "article" | "section") && element.has_class("opinion"))
+                    }) || (tag == "sup"
+                            && element_stack.get(depth).is_some_and(|index| {
+                                let element = &elements[*index];
+                                element.has_class("ldml-superscript") && markup_tag_end(&markup[element.markup_start..])
+                                    .and_then(|end| markup.get(element.markup_start + end + 1..at))
+                                    .is_some_and(courtlistener_ldml_bracketed_marker)
+                            }))
+                    {
+                        // An enclosing close or EOF does not establish a complete role.
+                        if let Some(start) = closing_source_start {
+                            matched_role_starts.insert(start);
+                        }
+                    }
+                    for index in element_stack.drain(depth..) {
+                        elements[index].markup_end = end;
+                        elements[index].range.end = position;
+                    }
+                }
+                resource_org_depths.retain(|open| *open < depth);
+                if hidden_jumpback_depth.is_some_and(|open| open >= depth) {
+                    hidden_jumpback_depth = None;
+                }
+                if tag == "a" {
+                    if let Some(index) = open_note_references
+                        .iter()
+                        .rposition(|reference| reference.0 == depth)
+                    {
+                        let (_, target, start) = open_note_references.remove(index);
+                        note_references.push((target, ScalarRange { start, end: position }));
+                    }
+                }
+                if tag == "ref" {
+                    if let Some(index) = open_cited_authorities
+                        .iter()
+                        .rposition(|authority| authority.0 == depth)
+                    {
+                        let (_, mut authority) = open_cited_authorities.remove(index);
+                        authority.citation = normalize_javascript_whitespace(&authority.citation);
+                        if authority.citation.is_empty() {
+                            authority.citation = authority.canonical.clone().unwrap_or_default();
+                        }
+                        let key = authority
+                            .canonical
+                            .as_ref()
+                            .unwrap_or(&authority.citation)
+                            .to_lowercase();
+                        if !key.is_empty() && cited_authority_keys.insert(key) {
+                            cited_authorities.push(authority);
+                        }
+                    }
+                }
+                if let Some(index) = open_excluded
+                    .iter()
+                    .rposition(|entry| entry.tag == tag && entry.depth == depth)
+                {
+                    let pending = open_excluded.remove(index);
+                    if position > pending.start {
+                        exclusions.push(ScalarRange {
+                            start: pending.start,
+                            end: position,
+                        });
+                    }
+                }
+                tag_stack.truncate(depth);
+            }
+            if provider.is_courtlistener() {
+                if let Some(depth) = declared_body_stack
+                    .iter()
+                    .rposition(|index| elements[*index].tag.eq_ignore_ascii_case(&tag))
+                {
+                    let element = &elements[declared_body_stack[depth]];
+                    declared_body_stack.truncate(depth);
+                    if closing_source_start != Some(element.markup_start) {
+                        // An enclosing P close can end the physical element before
+                        // its supplied container close. Keep that literal graph and
+                        // recover the declared body from its own matching tokens.
+                        matched_role_starts.insert(element.markup_start);
+                        let label = element.attributes.get("id").cloned().unwrap_or_default();
+                        let mut body = element_node(NodeKind::Section, label, element);
+                        body.markup_tag = Some(tag.clone());
+                        body.range.end = position;
+                        recovered_body_blocks.push(body);
+                    }
+                }
+            }
+            if tag == "span" && text_page.as_ref().is_some_and(|page| tag_stack.len() <= page.depth) {
+                text_page = None;
+            }
+            // Typed owners close with their actual source element, including
+            // active descendants when the source closes an enclosing element.
+            let closing = if provider.is_courtlistener() {
+                closing_source_start.and_then(|start| {
+                    open.iter().position(|entry| entry.markup_start.is_some_and(|position| position >= start))
+                })
+            } else {
+                open.iter().rposition(|entry| entry.markup_tag.as_deref() == Some(tag.as_str()))
+            };
+            if let Some(index) = closing {
+                let stop = if provider.is_courtlistener() {
+                    open.len()
+                } else {
+                    index + 1
+                };
+                for mut pending in open.drain(index..stop).rev() {
+                    if position > pending.range.start
+                        || (provider.is_courtlistener() && pending.kind != NodeKind::Page)
+                    {
+                        pending.range.end = position;
+                        blocks.push(pending);
+                    }
+                }
+            }
+            if break_tag(&tag)
+                && !(provider.is_courtlistener() && tag == "content")
+            {
+                append_break(&mut text, &mut position);
+            }
+            at = end;
+            continue;
+        }
+        let Some((tag, attrs)) = parse_tag(raw, false) else {
+            at = end;
+            continue;
+        };
+        let syntactic_self_closing = raw[..raw.len() - 1]
+            .trim_end_matches(javascript_whitespace)
+            .ends_with('/');
+        let attrs = if syntactic_self_closing {
+            attrs
+                .trim_end_matches(javascript_whitespace)
+                .strip_suffix('/')
+                .unwrap_or(attrs)
+        } else {
+            attrs
+        };
+        parse_attributes(attrs, &mut attributes);
+        if !harvard_casebody
+            && matches!(tag.as_str(), "section" | "article")
+            && contains_ascii_word(raw, "casebody", true)
+        {
+            harvard_casebody = true;
+        }
+        let self_closing = syntactic_self_closing || void_tag(&tag);
+        if provider.is_courtlistener() && tag == "pre" && !self_closing {
+            // Preserve the inline source seam without creating a PRE wrapper
+            // break or charging preceding collapsed whitespace to its range.
+            flush_inline_whitespace(&mut text, &mut position, &mut inline_whitespace);
+            ignore_pre_linefeed = matches!(markup_serialization, MarkupSerialization::HtmlSource);
+        }
+        let depth = tag_stack.len();
+        if provider.is_courtlistener() && !self_closing {
+            if attribute(&attributes, "id") == "resource-org-text" {
+                resource_org_depths.push(depth);
+            }
+            // The retained publisher stylesheet hides jumpback UI only within
+            // this actual source container. Its markup and link stay preserved
+            // in the source graph; it contributes no visible opinion text.
+            if (resource_org_context || !resource_org_depths.is_empty()) && has_class(&attributes, "jumpback") {
+                hidden_jumpback_depth.get_or_insert(depth);
+            }
+        }
+        if provider.is_courtlistener() && tag == "a" && !self_closing {
+            if let Some(target) = attribute(&attributes, "href").strip_prefix('#').filter(|target| !target.is_empty()) {
+                open_note_references.push((depth, target.to_owned(), position));
+            }
+        }
+        if tag == "ref" && !self_closing {
+            let canonical = attribute(&attributes, "uk:canonical");
+            let kind = attribute(&attributes, "uk:type");
+            open_cited_authorities.push((
+                depth,
+                CitedAuthority {
+                    citation: String::new(),
+                    canonical: (!canonical.is_empty()).then(|| canonical.to_owned()),
+                    kind: (!kind.is_empty()).then(|| kind.to_owned()),
+                },
+            ));
+        }
+        let footnote_body = courtlistener_footnote_body(provider, &tag, &attributes);
+        let mut identity = native_identity(provider, &tag, &attributes, footnote_body, page_citations);
+        if provider.is_courtlistener() {
+            if let Some(identity) = &mut identity {
+                identity.markup_start = Some(at);
+                identity.markup_attributes = attributes
+                    .iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                    .collect();
+            }
+        }
+        if !self_closing {
+            tag_stack.push(tag.clone());
+            if provider.is_courtlistener()
+                && (footnote_body || contains_ascii_word(attribute(&attributes, "class"), "footnotes", true))
+            {
+                open_excluded.push(OpenRange {
+                    tag: tag.clone(),
+                    depth,
+                    start: position,
+                });
+            }
+        }
+        if provider.is_courtlistener()
+            && !self_closing
+            && tag == "span"
+            && contains_ascii_word(attribute(&attributes, "class"), "star-pagination", false)
+            && identity
+                .as_ref()
+                .is_none_or(|value| value.kind != NodeKind::Page)
+        {
+            let (citation_index, page_scheme) = page_citation_identity(&attributes);
+            let id = attribute(&attributes, "id");
+            let mut page = markup_node(NodeKind::Page, String::new(), (!id.is_empty()).then(|| id.to_owned()));
+            page.markup_start = Some(at);
+            page.markup_attributes = attributes
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                .collect();
+            page.markup_tag = Some("span".to_owned());
+            page.range.start = position;
+            page.series = page_series(citation_index, page_scheme.as_deref());
+            text_page = Some(TextPage { page, depth, citation_index, page_scheme });
+        }
+        if identity
+            .as_ref()
+            .is_some_and(|value| value.kind == NodeKind::Page)
+        {
+            let mut page = identity.take().unwrap();
+            // (A page-number element is a line of its own; CourtListener's page labels stand in the text's line.)
+            if tag == "page-number" {
+                append_break(&mut text, &mut position);
+            }
+            page.range.start = position;
+            page.markup_tag = Some(tag.clone());
+            page_starts.push((page, None));
+        } else if let Some(mut identity) = identity.filter(|value| value.kind != NodeKind::Page) {
+            append_break(&mut text, &mut position);
+            identity.markup_tag = Some(tag.clone());
+            identity.range.start = position;
+            identity.parent_id = open
+                .iter()
+                .rev()
+                .find(|entry| {
+                    if provider.is_courtlistener() {
+                        entry.kind != NodeKind::Page
+                    } else if matches!(identity.kind, NodeKind::Prose | NodeKind::Heading) {
+                        matches!(entry.kind, NodeKind::Prose | NodeKind::Footnote | NodeKind::Section)
+                    } else {
+                        entry.kind == identity.kind
+                    }
+                })
+                .and_then(|entry| {
+                    entry.markup_start.map_or_else(|| entry.label.clone(), |start| Some(format!("native-markup-{start}")))
+                });
+            if self_closing
+                && provider.is_courtlistener()
+                && identity.kind != NodeKind::Page
+            {
+                identity.range.end = position;
+                blocks.push(identity);
+            } else {
+                open.push(identity);
+            }
+        }
+        if tag == "br" {
+            append_break(&mut text, &mut position);
+        }
+        if provider.is_courtlistener() {
+            let tag = raw[1..]
+                .trim_start_matches(javascript_whitespace)
+                .split(|c: char| javascript_whitespace(c) || matches!(c, '/' | '>'))
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let index = elements.len();
+            elements.push(MarkupElement {
+                markup_start: at,
+                markup_end: end,
+                tag,
+                attributes: attributes
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                parent: element_stack.last().copied(),
+                range: ScalarRange {
+                    start: position,
+                    end: position,
+                },
+            });
+            if !self_closing {
+                element_stack.push(index);
+                if [
+                    "opinion_text",
+                    "concurrence_text",
+                    "dissent_text",
+                    "syllabus",
+                ]
+                .iter()
+                .any(|tag| elements[index].tag.eq_ignore_ascii_case(tag))
+                {
+                    declared_body_stack.push(index);
+                }
+            }
+        }
+        at = if matches!(tag.as_str(), "script" | "style") && !self_closing {
+            // Raw-text contents are source bytes, not visible opinion prose or
+            // nested markup. Preserve the element, then visit its closing tag.
+            markup[end..]
+                .match_indices("</")
+                .find_map(|(offset, _)| {
+                    let closing = &markup[end + offset + 2..];
+                    let name = closing.get(..tag.len())?;
+                    (name.eq_ignore_ascii_case(&tag)
+                        && closing[tag.len()..]
+                            .chars()
+                            .next()
+                            .is_some_and(|value| javascript_whitespace(value) || value == '>'))
+                    .then_some(end + offset)
+                })
+                .unwrap_or(markup.len())
+        } else {
+            end
+        };
+    }
+    // CourtListener normalizes ordinary inline text while appending it. A
+    // later sweep would alter PRE whitespace after its UTF-16 ranges were set.
+    let mut normalized = if provider.is_courtlistener() {
+        text
+    } else {
+        normalized_text(text)
+    };
+    if provider.is_courtlistener() {
+        // Westlaw's star pages (span.co_starPage): the printed label is its EM child, or a span after its accessibility
+        // label ("Star page 412", which is no part of the number), or the span's own words where it has no child; and a
+        // declared page_number element. Each stands once.
+        let coordinates = ScalarText::new(&normalized);
+        let words = |element: &MarkupElement| coordinates.slice_utf16(element.range.start..element.range.end).map(trim_js);
+        let star = |element: &MarkupElement| element.tag == "span" && element.has_class("co_starPage");
+        let mut placed = page_starts.iter().filter_map(|(page, _)| page.markup_start).collect::<HashSet<_>>();
+        let original_page_starts = page_starts.len();
+        for (index, element) in elements.iter().enumerate() {
+            let Some(parent_index) = element.parent else {
+                continue;
+            };
+            let parent = &elements[parent_index];
+            let accessibility = &elements[parent_index + 1];
+            let accessible_span = element.tag == "span"
+                && index == parent_index + 2
+                && accessibility.tag == "span"
+                && accessibility.parent == Some(parent_index)
+                && accessibility.has_class("co_accessibilityLabel")
+                && !elements.get(index + 1).is_some_and(|next| next.parent == Some(index) || next.parent == Some(parent_index));
+            if (element.tag != "em" && !accessible_span) || !star(parent) {
+                continue;
+            }
+            let Some(label) = words(element).and_then(|text| text.strip_prefix('*')).map(trim_js).filter(|label| short_number(label)) else {
+                continue;
+            };
+            let scope = if accessible_span {
+                if words(accessibility) != Some(format!("Star page {label}").as_str())
+                    || words(element) != Some(format!("*{label}").as_str())
+                    || placed.contains(&parent.markup_start)
+                {
+                    continue;
+                }
+                let Some(scope) = courtlistener_opinion_page_scope(&elements, parent) else {
+                    continue;
+                };
+                Some(scope)
+            } else {
+                None
+            };
+            let mut page = element_node(NodeKind::Page, format!("{}", label.parse::<u32>().map_err(EngineError::source)?), parent);
+            page.aliases = accessible_span.then(|| vec![format!("*{label}")]);
+            placed.insert(parent.markup_start);
+            page_starts.push((page, scope));
+        }
+        for (index, element) in elements.iter().enumerate() {
+            if !star(element) || elements.get(index + 1).is_some_and(|next| next.parent == Some(index)) || placed.contains(&element.markup_start) {
+                continue;
+            }
+            let Some(printed) = words(element) else {
+                continue;
+            };
+            let Some(label) = printed.strip_prefix('*').filter(|label| short_number(label)) else {
+                continue;
+            };
+            // This literal marker has no accessibility-label child. Its page ends within the actual opinion, before
+            // separate notes or a footer.
+            let Some(scope) = courtlistener_opinion_page_scope(&elements, element) else {
+                continue;
+            };
+            let mut page = element_node(NodeKind::Page, format!("{}", label.parse::<u32>().map_err(EngineError::source)?), element);
+            page.aliases = Some(vec![printed.to_owned()]);
+            placed.insert(element.markup_start);
+            page_starts.push((page, Some(scope)));
+        }
+        for element in elements.iter().filter(|element| element.tag == "page_number") {
+            if !matched_role_starts.contains(&element.markup_start) || placed.contains(&element.markup_start) {
+                continue;
+            }
+            let Some(label) = words(element).map(page_value).filter(|label| short_number(label)) else {
+                continue;
+            };
+            let page = element_node(NodeKind::Page, format!("{}", label.parse::<u32>().map_err(EngineError::source)?), element);
+            page_starts.push((page, courtlistener_opinion_page_scope(&elements, element)));
+        }
+        if page_starts.len() != original_page_starts {
+            page_starts.sort_by_key(|(page, _)| page.range.start);
+        }
+    }
+    let leading = (normalized.len() - normalized.trim_start_matches(javascript_whitespace).len())
+        .min(pre_text_bounds.map_or(usize::MAX, |(start, _)| start));
+    let leading_trim = utf16_len(&normalized[..leading]);
+    let trailing = normalized
+        .trim_end_matches(javascript_whitespace)
+        .len()
+        .max(leading)
+        .max(pre_text_bounds.map_or(0, |(_, end)| end));
+    let trimmed = &normalized[leading..trailing];
+    let text_utf16 = utf16_len(trimmed);
+    let raw_end = leading_trim + text_utf16;
+    for index in element_stack {
+        elements[index].markup_end = markup.len();
+        elements[index].range.end = raw_end;
+    }
+    for element in &mut elements {
+        element.range.start = element.range.start.clamp(leading_trim, raw_end) - leading_trim;
+        element.range.end = element.range.end.clamp(leading_trim, raw_end) - leading_trim;
+    }
+    for (_, target, start) in open_note_references {
+        note_references.push((target, ScalarRange { start, end: raw_end.max(start) }));
+    }
+    for (_, range) in &mut note_references {
+        range.start = range.start.clamp(leading_trim, raw_end) - leading_trim;
+        range.end = range.end.clamp(leading_trim, raw_end) - leading_trim;
+    }
+    for pending in open_excluded {
+        if raw_end > pending.start {
+            exclusions.push(ScalarRange {
+                start: pending.start,
+                end: raw_end,
+            });
+        }
+    }
+    for mut pending in open {
+        if raw_end > pending.range.start
+            || (provider.is_courtlistener() && pending.kind != NodeKind::Page)
+        {
+            pending.range.end = raw_end.max(pending.range.start);
+            blocks.push(pending);
+        }
+    }
+    let note_ends = blocks
+        .iter()
+        .filter(|block| block.kind == NodeKind::Footnote)
+        .filter_map(|block| Some((block.markup_start?, block.range.end)))
+        .collect::<HashMap<_, _>>();
+    let page_ends = {
+        let mut next_by_track = HashMap::new();
+        let mut ends = vec![raw_end; page_starts.len()];
+        for (index, (page, _)) in page_starts.iter().enumerate().rev() {
+            // Parallel reporters paginate the same opinion independently, each its numbering. An unqualified marker still
+            // has only source-order evidence.
+            ends[index] = if !page.series.is_empty() {
+                next_by_track.insert(page.series.as_str(), page.range.start).unwrap_or(raw_end)
+            } else {
+                page_starts
+                    .get(index + 1)
+                    .map_or(raw_end, |(next, _)| next.range.start)
+            };
+        }
+        ends
+    };
+    for ((mut page, scope), end) in page_starts.into_iter().zip(page_ends) {
+        let (end, scope_parent) = scope.map_or((end, None), |(scope_end, id)| {
+            (end.min(scope_end), Some(id))
+        });
+        if end > page.range.start {
+            // Literal elements retain source-byte order. A note-contained page
+            // belongs to its nearest declared Footnote, including repeated
+            // reporter labels; its body cannot continue into a sibling note.
+            let note_owner = page.markup_start.and_then(|start| element_at(&elements, start)).and_then(|index| {
+                ancestors(&elements, index).find_map(|at| {
+                    let start = elements[at].markup_start;
+                    note_ends.get(&start).map(|&note_end| (note_end, format!("native-markup-{start}")))
+                })
+            });
+            let (end, parent_id) = note_owner.map_or((end, scope_parent), |(note_end, id)| {
+                (end.min(note_end), Some(id))
+            });
+            page.range.end = end;
+            page.parent_id = parent_id;
+            blocks.push(page);
+        }
+    }
+    // Pre-trim normalized-provider UTF-16 becomes rendered-document UTF-16: the leading trim is subtracted.
+    for block in blocks.iter_mut().chain(&mut recovered_body_blocks) {
+        // Empty source structure remains a point in the trimmed document.
+        if provider.is_courtlistener() && block.kind != NodeKind::Page {
+            block.range.start = block.range.start.clamp(leading_trim, raw_end);
+            block.range.end = block.range.end.clamp(block.range.start, raw_end);
+        }
+        block.range = ScalarRange { start: block.range.start.saturating_sub(leading_trim), end: block.range.end.saturating_sub(leading_trim) };
+    }
+    let projected_exclusions = exclusions.into_iter()
+        .map(|range| ScalarRange { start: range.start.saturating_sub(leading_trim), end: range.end.saturating_sub(leading_trim).min(text_utf16) })
+        .collect();
+    normalized.truncate(trailing);
+    normalized.drain(..leading);
+    let coordinates = ScalarText::new(&normalized);
+    for (_, range) in &mut note_references {
+        let Some(text) = coordinates.slice_utf16(range.start..range.end) else { continue };
+        let trimmed = trim_js(text);
+        let leading = text.len() - text.trim_start_matches(javascript_whitespace).len();
+        range.start += utf16_len(&text[..leading]);
+        range.end = range.start + utf16_len(trimmed);
+    }
+    Ok(RenderedMarkup {
+        text: normalized,
+        blocks,
+        recovered_body_blocks,
+        elements,
+        matched_role_starts,
+        exclusions: projected_exclusions,
+        cited_authorities,
+        note_references,
+        source_hash: Some(Sha256::digest(markup.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()),
+        harvard_casebody,
+    })
+}
+
+fn report_start(citation: Option<&str>) -> Option<u32> {
+    citation.and_then(legal_citations::cues::canadian_report_start)
+}
+
+pub(super) fn source_heading_exclusion(tag: &str, attributes: &BTreeMap<String, String>) -> bool {
+    matches!(
+        tag,
+        "blockquote" | "head-matter" | "headnotes" | "parties" | "judges" | "attorneys"
+    ) || attributes.get("id").is_some_and(|id| id == "headmatter")
+        || attributes.get("class").is_some_and(|classes| {
+            classes
+                .split_ascii_whitespace()
+                .any(|class| class == "head-matter")
+        })
+}
+
+pub fn analyze_native_markup(input: NativeMarkupInput) -> Result<DocumentStructure, EngineError> {
+    // The record as given is the source: everything read from it follows from it.
+    let source_sha256 = legal_structure_model::serialization_sha256(&input);
+    let NativeMarkupInput {
+        provider,
+        id,
+        url,
+        text: fallback_text,
+        markup,
+        citation,
+        page_citations,
+        markup_ancestors,
+        scope,
+    } = input;
+    let use_markup = markup
+        .as_deref()
+        .is_some_and(|value| !trim_js(value).is_empty());
+    let rendered = use_markup
+        .then(|| {
+            render_markup_in_context(
+                provider,
+                markup.as_deref().unwrap(),
+                &page_citations,
+                markup_ancestors.iter().any(|ancestor| {
+                    ancestor
+                        .attributes
+                        .get("id")
+                        .is_some_and(|id| id == "resource-org-text")
+                }),
+                scope.markup_serialization,
+            )
+        })
+        .transpose()?;
+    let mut rendered = if let Some(mut rendered) = rendered {
+        if rendered.text.is_empty() {
+            rendered.text = fallback_text;
+        }
+        rendered
+    } else {
+        RenderedMarkup { text: fallback_text, ..RenderedMarkup::default() }
+    };
+    // What CourtListener's markup declares beyond the generic reading, for its passes after derivation.
+    #[cfg(feature = "courtlistener")]
+    let declared_notes = provider.is_courtlistener().then(|| {
+        courtlistener::evidence(
+            markup.as_deref(), &scope, &rendered.elements, &rendered.text, &mut rendered.blocks, &mut rendered.exclusions,
+            std::mem::take(&mut rendered.recovered_body_blocks), &rendered.matched_role_starts,
+        )
+    });
+    let profile = if provider.is_courtlistener() && !rendered.harvard_casebody {
+        DetectionProfile::CaseContiguousComplete
+    } else {
+        DetectionProfile::CaseLossy
+    };
+    // Exact UTF-16 in final rendered/fallback text, never source markup.
+    let text_utf16 = utf16_len(&rendered.text);
+    // Each block the markup declares is a node, its element's tag and attributes on it.
+    let mut claims = std::mem::take(&mut rendered.blocks);
+    for (index, node) in claims.iter_mut().enumerate() {
+        node.id = node.markup_start.map_or_else(
+            || format!("native-{:06}", index + 1),
+            |start| format!("native-markup-{start}"),
+        );
+        node.range.end = node.range.end.min(text_utf16);
+        // (An "li" is a list item, whatever it declares: `analyze_native_markup` makes it one after derivation.)
+        let listed = node.markup_tag.as_deref() == Some("li");
+        node.marker_range = node.marker_range.filter(|_| node.kind == NodeKind::Footnote && !listed);
+        if node.kind == NodeKind::Cell && !listed {
+            let span = |name: &str| node.markup_attributes.get(name).and_then(|value| value.parse().ok());
+            node.row_span = span("rowspan");
+            node.column_span = span("colspan");
+        }
+    }
+    // Where inference reads nothing, in UTF-16 as the CourtListener passes after derivation read it: in the markup's
+    // notes no paragraph or heading, and in matter no heading opens in (head matter, a quotation, the parties, or all
+    // of a text whose enclosing markup is such matter).
+    let mut body_exclusions = std::mem::take(&mut rendered.exclusions);
+    // A note's printed label the markup declares is the note's, never a paragraph's number inference reads there.
+    if provider.is_courtlistener() {
+        body_exclusions.extend(claims.iter().filter(|node| node.kind == NodeKind::Footnote && node.markup_start.is_some())
+            .filter_map(|node| node.marker_range.filter(|range| range.start < range.end)));
+    }
+    let mut heading_exclusions = body_exclusions.clone();
+    if provider.is_courtlistener() {
+        // A heading the markup declares is the one heading there: inference reads none again in it.
+        heading_exclusions.extend(claims.iter().filter(|node| node.kind == NodeKind::Heading && node.markup_start.is_some() && node.markup_tag.is_some())
+            .map(|node| node.heading_range.unwrap_or(node.range)));
+        heading_exclusions.extend(
+            rendered
+                .elements
+                .iter()
+                .filter(|element| source_heading_exclusion(&element.tag, &element.attributes))
+                .map(|element| element.range),
+        );
+        if markup_ancestors
+            .iter()
+            .any(|ancestor| source_heading_exclusion(&ancestor.tag, &ancestor.attributes))
+        {
+            heading_exclusions.push(ScalarRange { start: 0, end: text_utf16 });
+        }
+    }
+    let exclusion = |range: &ScalarRange, applies_to: &[NodeKind]| Exclusion { range: *range, applies_to: applies_to.to_vec() };
+    let exclusions = body_exclusions
+        .iter()
+        .map(|range| exclusion(range, &[NodeKind::Paragraph, NodeKind::Heading]))
+        .chain(heading_exclusions[body_exclusions.len()..].iter().map(|range| exclusion(range, &[NodeKind::Heading])))
+        .collect::<Vec<_>>();
+    let mut structure = DocumentStructure::new(id, provider.as_str(), rendered.text, ORIGIN);
+    structure.url = url;
+    structure.doc_type = Some("cases".to_owned());
+    structure.source_sha256 = Some(source_sha256);
+    structure.scope = Scope { kind: scope.kind, excerpt_of: scope.excerpt_of };
+    structure.nodes = claims;
+    structure.cited_authorities = rendered.cited_authorities;
+    if provider.is_courtlistener() {
+        structure.markup_elements = rendered.elements;
+        structure.markup_ancestors = markup_ancestors;
+        structure.markup_sha256 = rendered.source_hash;
+    }
+    let mut structure = legal_structure::derive_reading(structure, profile, report_start(citation.as_deref()), exclusions);
+    // A list's item is one, read as the kind its block declares until here.
+    for node in &mut structure.nodes {
+        let tag = node.markup_tag.as_deref();
+        if tag == Some("li") || node.kind == NodeKind::List && matches!(tag, Some("dt" | "dd")) {
+            node.kind = NodeKind::ListItem;
+        }
+    }
+    #[cfg(not(feature = "courtlistener"))]
+    let _ = (rendered.note_references, rendered.matched_role_starts, heading_exclusions, body_exclusions);
+    #[cfg(feature = "courtlistener")]
+    if let Some(declared_notes) = declared_notes {
+        courtlistener::finish(&mut structure, rendered.note_references, &rendered.matched_role_starts, declared_notes);
+    }
+    structure.refresh_revision().expect("Typed document structure is serializable");
+    Ok(structure)
+}
+
+/// The Westlaw opinion block (div.co_opinionBlock) a star page stands in: its page ends where the block does.
+fn courtlistener_opinion_page_scope(elements: &[MarkupElement], element: &MarkupElement) -> Option<(usize, String)> {
+    let owner = std::iter::successors(element.parent, |&at| elements[at].parent)
+        .map(|at| &elements[at])
+        .find(|owner| owner.tag == "div" && owner.has_class("co_opinionBlock"))?;
+    (owner.range.end >= element.range.end && owner.range.end > element.range.start)
+        .then(|| (owner.range.end, format!("native-markup-{}", owner.markup_start)))
+}
+
+/// An id that names a note: "fn-3", "footnote_2", "fn3", "ftn3". On a block that holds a note (an aside, div, li or
+/// section, `courtlistener_footnote_body`) it makes the block a note's body, out of the opinion's paragraphs and headings.
+/// On an inline element it says nothing: CourtListener's renditions set such ids on the calls in the opinion's text
+/// (`<sup id="fn3">`, `<a id="fn-3">`), which the call readers read.
+fn footnote_id(id: &str) -> bool {
+    static ID: OnceLock<Regex> = OnceLock::new();
+    ID.get_or_init(|| Regex::new(r"(?i)^(?:(?:fn|footnote)[_-]|fn\d|ftn\d)").unwrap()).is_match(id)
+}
+
+fn courtlistener_footnote_body(provider: DocumentProvider, tag: &str, attributes: &Attributes<'_>) -> bool {
+    provider.is_courtlistener()
+        && (matches!(tag, "footnote" | "footnote_body")
+            || (matches!(tag, "aside" | "div" | "li" | "section")
+                && (contains_ascii_word(attribute(attributes, "class"), "footnote", true)
+                    || has_class(attributes, "co_footnoteBody")
+                    || footnote_id(attribute(attributes, "id")))))
+}
+
+fn courtlistener_ldml_bracketed_marker(raw: &str) -> bool {
+    raw.strip_prefix('[')
+        .and_then(|number| number.strip_suffix(']'))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn courtlistener_ldml_note(element: &MarkupElement) -> bool {
+    element.is("div") && element.has_class("ldml-note")
+}

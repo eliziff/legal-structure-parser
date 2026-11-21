@@ -3,13 +3,13 @@
 //! after the body up to its call), and the authorities they cite. Offsets count UTF-16 units, as the host's text does.
 
 use serde::{Deserialize, Serialize};
-use legal_structure::citations::aliases::SourceAliasGroup;
+use legal_citations::aliases::SourceAliasGroup;
 use indexmap::IndexMap;
-use legal_structure::citations::api::{self, QuoteCitationPart};
-use legal_structure::citations::authorities::{authorities, AuthoritiesRequest};
-use legal_structure::citations::source::{references, ReferencePart, SourcePart};
-use legal_structure::citations::url::{canlii_page, CanliiPage};
-use legal_structure::citations::{Authority, Citation, CitationStyle, Form, Format, NoteRange, OffsetUnit, Options, SplitTier, SupraMode};
+use legal_citations::api::{self, QuoteCitationPart};
+use legal_citations::authorities::{authorities, AuthoritiesRequest};
+use legal_citations::source::{references, ReferencePart, SourcePart};
+use legal_citations::url::{canlii_page, CanliiPage};
+use legal_citations::{Authority, Citation, CitationStyle, Form, Format, NoteRange, OffsetUnit, Options, SplitTier, SupraMode};
 use legal_structure::utf16_len as utf16;
 use legal_structure_model::{AuthorityTextUnit, SourceMapping};
 use std::collections::{HashMap, HashSet};
@@ -238,8 +238,8 @@ fn statute_core(citation: &Citation) -> Option<String> {
 
 /// A federal, Ontario or B.C. statute's CanLII page, as its address reads: its language, jurisdiction and id.
 #[cfg(all(feature = "canada", feature = "canlii"))]
-fn canlii_statute(url: Option<&str>) -> Option<(legal_structure::citations::url::CanliiLawPage, &'static str)> {
-    let page = legal_structure::citations::url::canlii_law_page(url?)?;
+fn canlii_statute(url: Option<&str>) -> Option<(legal_citations::url::CanliiLawPage, &'static str)> {
+    let page = legal_citations::url::canlii_law_page(url?)?;
     let dataset = STATUTE_DATASETS.iter().find(|(jurisdiction, _)| *jurisdiction == page.jurisdiction)?.1;
     ["stat", "astat"].contains(&page.kind.as_str()).then_some((page, dataset))
 }
@@ -333,7 +333,7 @@ pub fn brief_reading(units: &[AuthorityTextUnit], split_tier: SplitTier, join_bo
 }
 
 /// A span of a unit's text, in its UTF-16 offsets, and its words.
-type TextSpan = legal_structure::citations::Span;
+type TextSpan = legal_citations::Span;
 
 /// The brief as its book of authorities' draft reviews it: its units (as joined) with their citations' occurrences and a
 /// note's parts, each occurrence, and each authority in the order first cited.
@@ -638,7 +638,7 @@ fn serde_name(value: impl Serialize) -> String {
 /// names (its reference, its authority's key).
 enum Item<'a> {
     Citation(&'a Citation),
-    Source(&'a legal_structure::citations::source::Reference, String),
+    Source(&'a legal_citations::source::Reference, String),
 }
 
 /// A brief read, reviewed: each note part citing one statute takes the CanLII page A2AJ confirmed for it (`pages`, by

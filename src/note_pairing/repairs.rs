@@ -1,7 +1,7 @@
 //! Repairs to a backbone and its references: gaps, misread glyphs, labels out of order.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use legal_citations::cues;
+use legal_citations_model::engine::cues;
 use legal_structure_model::{layout, normalize_decimal_digit};
 use super::{chars_slice, numeric_value, Candidate, PairLine, Zone, MAX_VALUE};
 use super::refs::at_line_end;

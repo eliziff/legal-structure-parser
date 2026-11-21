@@ -9,11 +9,18 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "structure-inference")]
 pub fn detect_structure_candidate_runs(value: &str, refinements: bool, instrument: bool) -> Vec<StructureCandidateRun> {
+    detect_counted_candidate_runs(value, refinements, instrument).0
+}
+
+/// The text's candidate runs, and whether its sections were read by its count (`counted_spine`): the reading
+/// `resolve_counted_candidates` takes the count's word for.
+#[cfg(feature = "structure-inference")]
+pub fn detect_counted_candidate_runs(value: &str, refinements: bool, instrument: bool) -> (Vec<StructureCandidateRun>, bool) {
     let text = ScalarText::new(value);
     let mut runs = inference::raw_numeric_runs(&text);
     let mut raw_enumerators = inference::raw_enumerator_runs(&text);
     raw_enumerators.extend(inference::raw_bullet_runs(&text));
-    let (points, direct) = inference::detect_instrument_grammar(&text, refinements);
+    let (points, direct, by_count) = inference::detect_instrument_grammar(&text, refinements, instrument);
     let parent_indexes = points
         .iter()
         .enumerate()
@@ -153,7 +160,7 @@ pub fn detect_structure_candidate_runs(value: &str, refinements: bool, instrumen
         };
         (run.range.start, grammar, run.range.end)
     });
-    runs
+    (runs, by_count)
 }
 
 /// Whether a marker opens its count: 1, a, A, i, I.
@@ -173,10 +180,29 @@ fn opens_count(label: &str) -> bool {
 /// that number prose rather than sections take their own families' kinds: a decimal clause is a
 /// numbered paragraph wherever it stands, and any other count under a parent marker opens inside
 /// its parent's paragraph, so is a list.
-fn family_kinds(runs: &[StructureCandidateRun], spans: &[std::ops::Range<usize>], resolved: &mut [ResolvedCandidate<'_>]) {
+fn family_kinds(runs: &[StructureCandidateRun], spans: &[std::ops::Range<usize>], resolved: &mut [ResolvedCandidate<'_>], instrument: bool) {
     let own = |item: &ResolvedCandidate<'_>| {
         !item.quotation && matches!(item.role.role, Some(UnitRole::Paragraph | UnitRole::Item))
     };
+    // In an instrument (`instrument`: TEMP lever "counted-sections"), the sections its ladder reads and the schedules
+    // after them, each from its marker to its end: a count that opens inside one is its list, as one that opens
+    // inside a numbered paragraph is. A Part, a Division or an Article holds sections, and encloses none.
+    let mut sections: Vec<(usize, usize)> = runs
+        .iter()
+        .zip(spans)
+        .filter(|(run, _)| instrument && run.grammar == CandidateGrammar::Hierarchy)
+        .map(|(_, span)| &resolved[span.start])
+        .filter(|root| {
+            let kind = root.candidate.locator_kind.as_deref();
+            root.candidate.level == 0
+                && !root.quotation
+                && (matches!(kind, Some("schedule" | "exhibit" | "annex" | "appendix"))
+                    || matches!(root.role.role, Some(UnitRole::Section | UnitRole::Paragraph))
+                        && !matches!(kind, Some("part" | "division" | "article")))
+        })
+        .map(|root| (root.candidate.marker_range.start, root.candidate.range.end))
+        .collect();
+    sections.sort_unstable();
     let kinds: Vec<Option<UnitRole>> = runs
         .iter()
         .map(|run| run.markers.first().filter(|_| run.grammar != CandidateGrammar::Hierarchy).map(|marker| UnitRole::of_family(&marker.label)))
@@ -234,10 +260,12 @@ fn family_kinds(runs: &[StructureCandidateRun], spans: &[std::ops::Range<usize>]
             // A stray capital or number (a counsel's initial, a wrapped citation's volume) holds none
             // of the document's paragraphs.
             let encloses = |marks: &Vec<(usize, usize)>| marks.len() > 3 || marks.len() >= items[k].len();
-            let inside = outer.iter().filter(|(other, marks)| *other != k && encloses(marks)).any(|(_, marks)| {
+            let within = |marks: &[(usize, usize)]| {
                 let at = marks.partition_point(|(start, _)| *start < opens);
                 at > 0 && marks.get(at).map_or(opens < marks[at - 1].1, |next| next.0 > closes)
-            });
+            };
+            let inside = outer.iter().filter(|(other, marks)| *other != k && encloses(marks)).any(|(_, marks)| within(marks))
+                || within(&sections);
             if inside {
                 decided[k] = Some(UnitRole::Item);
             }
@@ -328,12 +356,39 @@ pub fn resolve_candidates(
     evidence: &[CandidateEvidenceV2],
     instrument: bool,
 ) -> Result<Vec<CandidateRoleV2>, EngineError> {
+    resolve_counted_candidates(runs, evidence, instrument, false)
+}
+
+/// `resolve_candidates`, told whether the runs' sections were read by the text's count (`by_count`, as
+/// `detect_counted_candidate_runs` reports it). An instrument's sections are then the numbers its count reads: one is a
+/// section however its line is set (its number alone before its text, no prose on its line, a margin number's place)
+/// and whatever becomes of the ladder under it.
+pub fn resolve_counted_candidates(
+    runs: &[StructureCandidateRun],
+    evidence: &[CandidateEvidenceV2],
+    instrument: bool,
+    by_count: bool,
+) -> Result<Vec<CandidateRoleV2>, EngineError> {
     let counted = counted_markers(runs);
+    let count_spine = instrument && by_count;
+    let rungs_count_on = count_spine && legal_structure_model::lever("rungs-count-on");
+    // (A section's own number, at the top of its ladder or under its Part: what the ladder reads under a section bears
+    // the section's number and its own, "5(1)".)
+    let spine_section = |run: &StructureCandidateRun, candidate: &StructureMarkerCandidate| {
+        count_spine
+            && run.grammar == CandidateGrammar::Hierarchy
+            && candidate.locator_kind.as_deref() == Some("section")
+            && !candidate.grammar_value.contains('(')
+    };
     let mut provision_starts = runs
         .iter()
-        .filter(|run| run.grammar == CandidateGrammar::Hierarchy && run.rooted && run.consecutive)
-        .flat_map(|run| run.markers.iter().map(|candidate| candidate.marker_range.start))
+        .filter(|run| run.grammar == CandidateGrammar::Hierarchy)
+        .flat_map(|run| {
+            let ladder = run.rooted && run.consecutive;
+            run.markers.iter().filter(move |candidate| ladder || spine_section(run, candidate)).map(|candidate| candidate.marker_range.start)
+        })
         .collect::<HashSet<_>>();
+
     let evidence_by_candidate = evidence_by_candidate(runs, evidence)?;
     let shows = |candidate: &StructureMarkerCandidate, observation: CandidateObservationV2| {
         evidence_by_candidate.get(candidate.id.as_str()).is_some_and(|item| item.observations.contains(&observation))
@@ -376,6 +431,13 @@ pub fn resolve_candidates(
     // A quotation's numbers are the quoted text's: they open none of this text's sections or
     // paragraphs, and decide nothing about them.
     let quoted = |candidate: &StructureMarkerCandidate| shows(candidate, CandidateObservationV2::Quotation);
+    // Where a count's sections stand: a count of numbers reading the same marker yields it, however its line is set.
+    let spine_starts = runs
+        .iter()
+        .flat_map(|run| {
+            run.markers.iter().filter(move |candidate| spine_section(run, candidate) && !quoted(candidate)).map(|candidate| candidate.marker_range.start)
+        })
+        .collect::<HashSet<_>>();
     let quoted_starts = runs
         .iter()
         .flat_map(|run| &run.markers)
@@ -437,14 +499,43 @@ pub fn resolve_candidates(
             let observations = distinct_observations(item);
             let seen = |observation: CandidateObservationV2| observations.contains(&observation);
             let vetoed = seen(CandidateObservationV2::Furniture) || seen(CandidateObservationV2::TranscriptLineNumber);
-            let marker = !vetoed
-                && (counted.contains(&candidate.marker_range.start) || seen(CandidateObservationV2::ComposedParagraph))
-                && !(seen(CandidateObservationV2::TableOrForm) && !seen(CandidateObservationV2::BodyProseFlow));
             let quotation = seen(CandidateObservationV2::Quotation);
+            let spine = spine_section(run, candidate) && !quotation;
+            // Under a count's section an unbroken ladder's marker is the section's own though no neighbour counts on to
+            // it: its section's one subsection, the "(3)" a repealed "(2)" left alone.
+            // (TEMP lever "rungs-count-on": a rung that counts on from the sibling before it, or is the first sibling's
+            // "(1)", is the section's own though a misread marker further on breaks the ladder: "(1)" over "(7)" read for
+            // "(2)".)
+            let counts_on = rungs_count_on && {
+                let at = run.markers.iter().position(|other| std::ptr::eq(other, candidate)).unwrap_or(0);
+                let number = |label: &str| label.trim().trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok();
+                let prior = run.markers[..at].iter().rev().find(|other| other.parent_candidate_id == candidate.parent_candidate_id);
+                match (number(&candidate.label), prior.and_then(|prior| number(&prior.label))) {
+                    (Some(here), Some(before)) => here == before + 1,
+                    (Some(here), None) => here == 1 && prior.is_none(),
+                    _ => false,
+                }
+            };
+            let rung = count_spine
+                && !quotation
+                && candidate.level > 0
+                && run.grammar == CandidateGrammar::Hierarchy
+                && run.rooted
+                && (run.consecutive || counts_on);
+            let marker = !vetoed
+                && (spine || rung || counted.contains(&candidate.marker_range.start) || seen(CandidateObservationV2::ComposedParagraph))
+                && !(seen(CandidateObservationV2::TableOrForm) && !seen(CandidateObservationV2::BodyProseFlow));
             // What a marker numbers; a numbered unit's kind here is provisional, the family's
             // (`family_kinds`) is final.
             let (role, rule) = if !marker {
                 (None, if vetoed { ResolutionRuleV2::DirectExclusion } else { ResolutionRuleV2::InsufficientEvidence })
+            } else if spine {
+                (
+                    Some(UnitRole::Section),
+                    ResolutionRuleV2::HierarchySection,
+                )
+            } else if run.grammar == CandidateGrammar::Numeric && spine_starts.contains(&candidate.marker_range.start) {
+                (None, ResolutionRuleV2::InsufficientEvidence)
             // The parser's composed reading of the marker's line decides first where it has one.
             } else if seen(CandidateObservationV2::ComposedParagraph)
                 && !quotation
@@ -456,12 +547,14 @@ pub fn resolve_candidates(
                 )
             // What an instrument's ladder reads under a section is the section's own (a subsection, a paragraph, a
             // clause: "8(1)(a)"), however its line is set.
+            // (Under a count's section the ladder is the section's own though a misread marker breaks it further on: each
+            // of its markers that counts is the section's.)
             } else if instrument
                 && !quotation
                 && candidate.level > 0
                 && run.grammar == CandidateGrammar::Hierarchy
                 && run.rooted
-                && run.consecutive
+                && (run.consecutive || count_spine)
                 && !yielded.contains(&run.markers[0].marker_range.start)
             {
                 (
@@ -518,13 +611,17 @@ pub fn resolve_candidates(
                     candidate_id: candidate.id.clone(),
                     role,
                     rule,
-                    counted: counted.contains(&candidate.marker_range.start),
+                    // (A count's section stands on the instrument's count, whatever its neighbours read as.)
+                    counted: spine || rung || counted.contains(&candidate.marker_range.start),
                 },
             });
         }
         spans.push(run_start..resolved.len());
     }
-    family_kinds(runs, &spans, &mut resolved);
+    // TEMP lever (remove before landing): "counted-sections" in LEGALPDF_LEVERS.
+    let counted_sections = instrument
+        && legal_structure_model::lever("counted-sections");
+    family_kinds(runs, &spans, &mut resolved, counted_sections);
     resolved.sort_by_key(|value| (value.candidate.range.start, value.candidate.range.end));
     Ok(resolved.into_iter().map(|resolved| resolved.role).collect())
 }
@@ -621,100 +718,6 @@ fn marker_readings(label: &str) -> Vec<(String, u32, bool)> {
     found
 }
 
-#[cfg(feature = "structure-inference")]
-/// How a marker counts: its brackets, and whether it counts in digits, dotted digits, letters or
-/// roman numerals of either case, or is a bullet.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Family {
-    wrap: &'static str,
-    count: &'static str,
-}
-
-/// A marker's family and the value it counts, read whole: "(a)", "1.", "iv)", "[12]", "2.3", "•".
-/// A single letter that is also a roman numeral reads as a letter when `letter` says the letters
-/// of its brackets stand open at the letter before it.
-fn marker_family(
-    marker: &str,
-    letter: impl Fn(Family, u32, bool) -> bool,
-) -> Option<(Family, u32)> {
-    let text = marker.trim();
-    if text.chars().count() == 1 && (text == "o" || text.chars().all(|c| inference::BULLETS.contains(&c))) {
-        return Some((
-            Family {
-                wrap: "•",
-                count: "bullet",
-            },
-            1,
-        ));
-    }
-    let (wrap, inner) =
-        if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
-            ("()", inner)
-        } else if let Some(inner) = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-            ("[]", inner)
-        } else if let Some(inner) = text.strip_suffix(')') {
-            (")", inner)
-        } else if let Some(inner) = text.strip_suffix('.') {
-            (".", inner)
-        } else {
-            ("", text)
-        };
-    let insertion = inference::inserted_letter_token(inner.trim());
-    // An inserted letter retains its base counter's outline level; its label keeps the suffix.
-    let inner = insertion.map_or(inner.trim(), |(letter, _)| letter);
-    if inner.is_empty() || inner.chars().count() > 12 {
-        return None;
-    }
-    // The enumerator grammar's readings (`inference::counts`); of a token that is a letter and a numeral, the numeral,
-    // unless it is one letter `letter` says continues its letters. (A marker's numeral counts below 90.)
-    let readings = inference::counts(inner);
-    let read = |count: inference::Count, value: u32| {
-        let count = match count {
-            inference::Count::Decimal => "1",
-            inference::Count::Dotted(2) => "1.1",
-            inference::Count::Dotted(3) => "1.1.1",
-            inference::Count::Dotted(_) => "1.1.1.1",
-            inference::Count::Letter { upper } => if upper { "A" } else { "a" },
-            inference::Count::Roman { upper } => if upper { "I" } else { "i" },
-        };
-        (Family { wrap, count }, value)
-    };
-    let letters = readings.iter().copied().find(|(count, _)| matches!(count, inference::Count::Letter { .. }));
-    let numeral = readings.iter().copied().find(|(count, value)| matches!(count, inference::Count::Roman { .. }) && *value < 90);
-    if let Some((count, value)) = numeral {
-        if let Some((alpha, value)) = letters.filter(|_| inner.chars().count() == 1).map(|(count, value)| read(count, value)) {
-            if letter(alpha, value, insertion.is_some()) {
-                return Some((alpha, value));
-            }
-        }
-        return Some(read(count, value));
-    }
-    readings.into_iter().find(|(count, _)| !matches!(count, inference::Count::Roman { .. })).map(|(count, value)| read(count, value))
-}
-
-pub fn numbering_marker(
-    marker: &str,
-    previous: Option<&legal_structure_model::NumberingMarker>,
-) -> Option<legal_structure_model::NumberingMarker> {
-    let (family, ordinal) = marker_family(marker, |family, ordinal, inserted| {
-        previous.is_some_and(|previous| {
-            previous.family == format!("{}:{}", family.wrap, family.count)
-                && (previous.ordinal.checked_add(1) == Some(ordinal)
-                    || inserted && previous.ordinal == ordinal)
-        })
-    })?;
-    let mut components = marker
-        .trim()
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap_or_default();
-    components.pop();
-    Some(legal_structure_model::NumberingMarker {
-        family: format!("{}:{}", family.wrap, family.count),
-        ordinal,
-        prefix: components,
-    })
-}
+pub use legal_structure_model::layout::numbering::numbering_marker;
+use legal_structure_model::layout::numbering::{marker_family, Family};
 

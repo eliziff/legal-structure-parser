@@ -1,3 +1,6 @@
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 use legal_structure_core::{
     pair_numbered_footnotes as pair, provider_text_document_structure, utf16_len, StructureNode,
     Derivation, NodeKind, DocumentQuery, DocumentStructure, ProviderTextInput,

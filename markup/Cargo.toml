@@ -1,0 +1,34 @@
+[package]
+name = "legal-structure-markup"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The structure engine's readers of a decision's markup and of CourtListener's opinions"
+
+[features]
+default = ["a2aj", "courtlistener", "tna", "govinfo", "govuk-et", "hansard", "journal", "opinion"]
+# A publisher's readers, as the engine's own features name them.
+a2aj = ["legal-structure/a2aj"]
+courtlistener = ["legal-structure/courtlistener"]
+tna = ["legal-structure/tna"]
+govinfo = ["legal-structure/govinfo"]
+govuk-et = ["legal-structure/govuk-et"]
+hansard = ["legal-structure/hansard"]
+journal = ["legal-structure/journal"]
+# CourtListener's opinions read whole (src/opinion.rs).
+opinion = ["courtlistener"]
+# The TypeScript declarations of its types the engine serves (native/legal-structure-node's export-types).
+binding-types = ["dep:ts-rs", "legal-structure/binding-types"]
+
+[dependencies]
+legal-structure = { path = "..", default-features = false, features = ["structure-inference"] }
+legal-structure-model = { path = "../model" }
+legal-citations = { workspace = true }
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.11"
+ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
+
+[dev-dependencies]
+legal-citations-data.workspace = true
