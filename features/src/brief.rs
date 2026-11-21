@@ -9,7 +9,7 @@ use legal_citations::api::{self, QuoteCitationPart};
 use legal_citations::authorities::{authorities, AuthoritiesRequest};
 use legal_citations::source::{references, ReferencePart, SourcePart};
 use legal_citations::url::{canlii_page, CanliiPage};
-use legal_citations::{Authority, Citation, CitationStyle, Form, Format, NoteRange, OffsetUnit, Options, SplitTier, SupraMode};
+use legal_citations::{Authority, Citation, CitationStyle, Form, Format, NoteRange, OffsetUnit, Options, SplitTier};
 use legal_structure::utf16_len as utf16;
 use legal_structure_model::{AuthorityTextUnit, SourceMapping};
 use std::collections::{HashMap, HashSet};
@@ -302,7 +302,7 @@ pub fn brief_reading(units: &[AuthorityTextUnit], split_tier: SplitTier, join_bo
     aliases: impl FnOnce(Vec<String>) -> Result<Vec<Vec<String>>, String>) -> Result<BriefReading, String> {
     let BriefText { text, notes } = brief_text(units);
     let options = Options { resolve: false, notes: Some(notes.clone()), styles: Some(vec![CitationStyle::Mcgill, CitationStyle::Coal]),
-        early_references: true, split_tier: Some(split_tier), ..Options::default() };
+        early_references: true, split_tier, ..Options::default() };
     let extracted = api::extract(&api::ExtractRequest { text: text.clone(), markup_text: None, options, offset_unit: OffsetUnit::Utf16 })
         .map_err(|error| error.to_string())?;
     let digits = |value: &str| value.chars().filter(char::is_ascii_digit).collect::<String>();
@@ -658,7 +658,7 @@ pub fn brief_review(reading: BriefReading, pages: &[Vec<String>]) -> Result<Brie
         }
     }
     let resolved = api::resolve(&api::ResolveRequest { citations: citations.clone(), source_parts: source_parts.clone(),
-        supra_hint_mode: Some(SupraMode::Aggressive), supra_linking_mode: None, split_tier: Some(split_tier), linking: None,
+        split_tier, linking: None,
         extents: Vec::new(), reading_order: Some(order), notes: Some(notes), alias_groups,
         text: Some(text.clone()), offset_unit: OffsetUnit::Utf16 }).map_err(|error| error.to_string())?;
     let readings = authorities(&AuthoritiesRequest { citations: resolved.citations.clone(), authorities: resolved.authorities.clone() });
