@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use legal_citations::reference_names::{cited_names, read_citations, reference_name_ends};
 use legal_citations::url::{
     is_pdf_address, law_web_document, passage_locator, publisher_annotates_legal_references,
-    publisher_glues_section_labels, publisher_may_repeat_passages, source_anchor, source_url,
+    publisher_glues_section_labels, publisher_may_repeat_passages, source_anchor_within, source_url,
 };
 use serde::{Deserialize, Serialize};
 use crate::courtlistener_page::{print_page, PrintedPage};
@@ -127,8 +127,8 @@ pub fn source_link(query: &DocumentQuery, structure: &DocumentStructure, canlii:
             _ => None,
         });
     let anchor_on = |page: &str| match &pinpoint {
-        Some((kind, engine)) => source_anchor(page, kind, engine),
-        None => locator.and_then(|(kind, label)| source_anchor(page, kind, label)),
+        Some((kind, engine)) => source_anchor_within(page, kind, engine, None),
+        None => locator.and_then(|(kind, label)| source_anchor_within(page, kind, label, None)),
     };
     let link = |page: &str, verified_pdf: Option<VerifiedPdf>| match &pinpoint {
         Some((kind, engine)) => pinpoint_link(query, structure, page, kind, engine, &request.pinpoints),
@@ -216,7 +216,7 @@ pub fn quote_link(query: &DocumentQuery, structure: &DocumentStructure, canlii: 
         Some(QuoteBlockKind::Section) => ("section", NodeKind::Section),
         _ => ("page", NodeKind::Page),
     };
-    let anchor = label.and_then(|label| (label.kind != QuoteBlockKind::Page).then(|| source_anchor(url, kind, &label.shown)).flatten()
+    let anchor = label.and_then(|label| (label.kind != QuoteBlockKind::Page).then(|| source_anchor_within(url, kind, &label.shown, None)).flatten()
         .or_else(|| (!label.label.is_empty()).then(|| query.read_range(structure, node, &label.label, &label.label, 0)?
             .selected.into_iter().next()?.reading.node.anchor.clone()).flatten()));
     let quotes = vec![if found.correction.fragment.is_empty() { quote } else { found.correction.fragment.as_str() }.to_owned()];
@@ -236,7 +236,7 @@ fn pinpoint_link(query: &DocumentQuery, structure: &DocumentStructure, page: &st
     let linked = cited_passage_link(query, structure, &format!("{page}#{engine}"), pinpoints)?;
     let (base, fragment) = linked.split_once('#').unwrap_or((&linked, ""));
     let directives = fragment.strip_prefix(engine).unwrap_or("");
-    let fragment = format!("{}{directives}", source_anchor(base, kind, engine).unwrap_or_default());
+    let fragment = format!("{}{directives}", source_anchor_within(base, kind, engine, None).unwrap_or_default());
     Some(PassageLink { target: if fragment.is_empty() { base.to_owned() } else { format!("{base}#{fragment}") }, plan: None })
 }
 

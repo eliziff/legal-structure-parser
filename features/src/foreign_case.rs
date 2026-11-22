@@ -47,7 +47,7 @@ fn asked(text: &str) -> Vec<(&'static str, Asked)> {
     let mut asked = Vec::new();
     let neutral = crate::provider_citations(text, &read).into_iter()
         .find(|cited| cited.family == "neutral" && cited.jurisdiction.as_deref() == Some("uk"));
-    if let (Some(url), Some(cited)) = (read.iter().find_map(|cite| legal_citations::url::caselaw(cite, legal_citations::registry::registry())), neutral) {
+    if let (Some(url), Some(cited)) = (read.iter().find_map(|cite| legal_citations::url::caselaw(cite)), neutral) {
         asked.push(("tna", Asked::Tna { url, citation: cited.text.split_whitespace().collect::<Vec<_>>().join(" ") }));
     }
     let dockets = |court: fn(&Citation) -> bool| {
