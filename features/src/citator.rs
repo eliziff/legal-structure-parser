@@ -74,7 +74,7 @@ pub fn canadian_decision_link(answer: &str) -> bool {
     static BARE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"https?://[^\s<>"')\]]+"#).unwrap());
     let cited = |label: &str| provider_citations_in_text(label).into_iter().any(|cite| cite.family == "neutral"
         && cite.year.as_deref().is_some_and(|year| year.starts_with("19") || year.starts_with("20"))
-        && legal_citations::url::source_canlii_routes().contains_key(&cite.court.unwrap_or_default().to_uppercase()));
+        && legal_citations::registry::registry().canlii_route(&cite.court.unwrap_or_default()).is_some());
     let decision = |raw: &str| url::Url::parse(raw).is_ok_and(|url| {
         let host = url.host_str().unwrap_or("");
         let (host, path) = (host.strip_prefix("www.").unwrap_or(host), url.path().to_lowercase());
