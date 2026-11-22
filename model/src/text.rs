@@ -83,15 +83,19 @@ fn scalar_suffix(value: &str, start: usize) -> &str {
     &value[byte..]
 }
 
+fn is_year_token(token: &str) -> bool {
+    token.len() == 4 && token.parse::<u32>().is_ok_and(|year| (1800..=2099).contains(&year))
+}
+
 /// A note label opening a line before its text: up to four digits or a run of note symbols,
 /// followed by a space, or a stop or bracket and a space; "1endnote 1" (an endnote's number glued to
-/// its call) reads as one label.
+/// its call) reads as one label. Four-digit calendar years (`1800..=2099`) are excluded.
 pub fn line_start_label_prefix(text: &str) -> Option<LabelPrefix> {
     let leading = text.chars().take_while(|character| character.is_whitespace()).count();
     let trimmed = text.trim_start();
     let symbols: String = trimmed.chars().take(MAX_SYMBOL_LABEL_LEN).take_while(|character| is_note_symbol(*character)).collect();
     let token = if symbols.is_empty() { trimmed.chars().take(4).take_while(char::is_ascii_digit).collect() } else { symbols };
-    if token.is_empty() {
+    if token.is_empty() || is_year_token(&token) {
         return None;
     }
     let token_chars = token.chars().count();
@@ -118,6 +122,25 @@ pub fn label_prefix(text: &str) -> Option<LabelPrefix> {
     let stripped = text.trim();
     let count = stripped.chars().count();
     let pure = ((1..=MAX_SYMBOL_LABEL_LEN).contains(&count) && stripped.chars().all(is_note_symbol))
-        || ((1..=4).contains(&count) && stripped.chars().all(|character| character.is_ascii_digit()));
+        || ((1..=4).contains(&count)
+            && stripped.chars().all(|character| character.is_ascii_digit())
+            && !is_year_token(stripped));
     pure.then(|| LabelPrefix { label: normalize_label(stripped), start: leading, end: leading + count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{label_prefix, line_start_label_prefix};
+
+    #[test]
+    fn four_digit_years_are_not_treated_as_note_labels() {
+        assert!(label_prefix("2002").is_none());
+        assert!(line_start_label_prefix("2002 SCC 45").is_none());
+        assert!(label_prefix("1987").is_none());
+        assert_eq!(label_prefix("42").map(|p| p.label).as_deref(), Some("42"));
+        assert_eq!(
+            line_start_label_prefix("12 See supra.").map(|p| p.label).as_deref(),
+            Some("12")
+        );
+    }
 }
