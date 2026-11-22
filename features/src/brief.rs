@@ -323,7 +323,7 @@ pub fn brief_reading(units: &[AuthorityTextUnit], split_tier: SplitTier, join_bo
     let alias_groups = aliases(cases.iter().map(|(_, key)| key.clone()).collect())?.into_iter().zip(&cases)
         .map(|(keys, &(index, _))| SourceAliasGroup { index, keys }).collect();
     // The note parts that cite: only these can be an authority (a prose note is never one).
-    let references = references(&extracted.source_parts, Some(&citations), None, None, utf16);
+    let references = references(&extracted.source_parts, Some(&citations), utf16);
     #[cfg(all(feature = "canada", feature = "canlii"))]
     let statutes = statute_candidates(&references, &citations);
     #[cfg(not(all(feature = "canada", feature = "canlii")))]
