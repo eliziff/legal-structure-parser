@@ -15,9 +15,9 @@ resolver = "2"
 
 # First-party dependencies are the independent main checkouts beside this repository.
 [workspace.dependencies]
-legal-citations = { path = "../common-law-cite/crates/legal-citations" }
+legal-citations = { path = "../common-law-cite/crates/legal-citations", default-features = false, features = ["canada", "uk", "us"] }
 legal-text = { path = "../common-law-cite/crates/legal-text" }
-legal-citations-data = { path = "../common-law-cite/crates/legal-citations-data" }
+legal-citations-data = { path = "../common-law-cite/crates/legal-citations-data", default-features = false, features = ["canada", "uk", "us"] }
 
 [features]
 # Every provider adapter is built by default; a jurisdiction's instantiation builds only its own.
