@@ -113,6 +113,7 @@ fn cover_parties(lines: &[&str]) -> Vec<PartyGroup> {
 /// What a line of a judgment's front matter is: a party's role ("Respondent", "The Appellants (Plaintiffs)
 /// and Respondent by cross-appeal"), a labelled line ("DOCKET: C69420"), counsel's line ("A. Lawyer,
 /// for the appellant"), or another.
+#[cfg(feature = "structure-inference")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FrontMatterLine {
     Party,
@@ -121,6 +122,7 @@ pub(crate) enum FrontMatterLine {
     Other,
 }
 
+#[cfg(feature = "structure-inference")]
 pub(crate) fn front_matter_line(text: &str) -> FrontMatterLine {
     static PARTY: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(
         r"(?i)^(?:(?:the\s+)?(?:{})(?:\s*\([^()]*\))?(?:\s+and\s+\S[^\n\r\u{{2028}}\u{{2029}}]*)?)$",

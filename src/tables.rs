@@ -20,6 +20,7 @@ pub struct AuthoritativeTables<'a> {
 }
 
 impl<'a> AuthoritativeTables<'a> {
+    #[cfg(feature = "structure-inference")]
     pub(crate) fn is_empty(&self) -> bool {
         self.cells.is_empty()
     }
