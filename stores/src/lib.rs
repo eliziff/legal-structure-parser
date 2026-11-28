@@ -9,8 +9,12 @@ use legal_citations_data as _;
 
 pub mod a2aj;
 pub mod a2aj_store;
+#[cfg(feature = "citator-graph")]
 pub mod citator_graph;
+#[cfg(feature = "gold-store")]
 pub mod gold_store;
+#[cfg(feature = "courtlistener")]
 pub mod courtlistener;
+#[cfg(feature = "journals")]
 pub mod journal_store;
 pub mod sqlite;

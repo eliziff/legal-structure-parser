@@ -8,6 +8,7 @@
 use legal_citations_data as _;
 
 mod native_markup;
+#[cfg(feature = "opinion")]
 pub mod opinion;
 
 pub use native_markup::{analyze_native_markup, decode_entities, NativeMarkupInput};

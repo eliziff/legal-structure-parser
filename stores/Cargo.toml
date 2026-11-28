@@ -6,16 +6,21 @@ license = "MIT"
 description = "The local stores and the providers they mirror: A2AJ's documents and store, the citator graph, the journals database, CourtListener"
 
 [features]
+default = ["journals", "courtlistener", "citator-graph", "gold-store"]
+journals = ["legal-structure-markup/journal"]
+courtlistener = ["legal-structure-markup/courtlistener", "legal-structure-markup/opinion"]
+citator-graph = []
+gold-store = []
 # The TypeScript declarations of its types the engine serves (native/legal-structure-node's export-types).
 # citator-graph links the engine's data.
-data = ["dep:legal-citations-data"]
+data = ["dep:legal-citations-data", "citator-graph"]
 binding-types = ["dep:ts-rs", "legal-structure-features/binding-types", "legal-structure-markup/binding-types"]
 
 [dependencies]
 legal-structure = { path = "..", default-features = false, features = ["canada", "canlii", "citator", "document-query", "journal", "structure-inference"] }
 legal-structure-features = { path = "../features", features = ["canada", "canlii", "citator", "document-query", "structure-inference"] }
 legal-structure-model = { path = "../model" }
-legal-structure-markup = { path = "../markup" }
+legal-structure-markup = { path = "../markup", default-features = false, features = ["a2aj"] }
 legal-citations = { workspace = true }
 regex = "1.11"
 rusqlite = { version = "0.40.2", features = ["bundled"] }

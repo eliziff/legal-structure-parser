@@ -176,7 +176,10 @@ fn by_id<D: Send + Sync + 'static>(connection: &Connection, path: &Path, stamp: 
     let document = Document::new(&row, Source::Store);
     let Some(mut read) = document.read(language, document.doc_type().map_err(sql)?).map_err(sql)? else { return Ok(None) };
     read.printed_pages = a2aj::reporter_pages(path, id, read.metadata.language);
+    #[cfg(feature = "citator-graph")]
     let cited = crate::citator_graph::cited_names(path, id, read.metadata.language);
+    #[cfg(not(feature = "citator-graph"))]
+    let cited = Default::default();
     let found = readings(read, cited, make)?;
     keep(key, &found);
     Ok(Some(found))
@@ -317,13 +320,18 @@ pub fn search(path: &Path, search: &Search) -> CoreResult<Option<Vec<Listing>>> 
                 values.push(value.to_owned().into());
             }
         }
+        #[cfg_attr(not(feature = "citator-graph"), allow(unused_variables))]
         let ranked = search.sort_results.as_deref().is_none_or(|sort| sort == "default");
         // How often each match is cited: the higher of A2AJ's count and the citator's, where its graph is built beside the
         // store (through the store's keys for the document). Each misses citers the other finds: A2AJ has no count for most
         // of the Supreme Court's older decisions.
+        #[cfg(feature = "citator-graph")]
         let counted = {
-            { let graph = crate::citator_graph::graph_path(path); ranked && graph.exists() && connection.execute("ATTACH DATABASE ? AS graph", [graph.to_string_lossy()]).is_ok() }
+            let graph = crate::citator_graph::graph_path(path);
+            ranked && graph.exists() && connection.execute("ATTACH DATABASE ? AS graph", [graph.to_string_lossy()]).is_ok()
         };
+        #[cfg(not(feature = "citator-graph"))]
+        let counted = false;
         let cited = if counted {
             "MAX(COALESCE(document.citing_cases_count, 0), COALESCE((SELECT MAX(metric.citing_cases) FROM citation_lookup AS lookup
                 JOIN graph.authority_metric AS metric ON metric.cited_key = lookup.citation_key WHERE lookup.document_id = document.id), 0))"
