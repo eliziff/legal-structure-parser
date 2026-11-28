@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DAY: u64 = 24 * 60 * 60 * 1_000;
 /// The waits before a request that failed is made again. A page's runtime has one thread, and a wait here would hold up

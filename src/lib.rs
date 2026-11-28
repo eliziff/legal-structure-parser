@@ -56,6 +56,7 @@ pub use provider_text::{
     provider_text_document_structure, provider_text_outline_reading, windows_1252_punctuation, ProviderPage, ProviderSectionMap, ProviderTextInput,
     ProviderTextSourceKind,
 };
+#[cfg(feature = "structure-inference")]
 pub(crate) use tables::AuthoritativeTables;
 pub use text::javascript_whitespace;
 pub use text::{
@@ -93,8 +94,11 @@ pub fn derive_reading(structure: DocumentStructure, profile: DetectionProfile, r
 pub(crate) struct Evidence {
     structure: DocumentStructure,
     profile: DetectionProfile,
+    #[cfg_attr(not(feature = "structure-inference"), allow(dead_code))]
     report_start_page: Option<u32>,
+    #[cfg_attr(not(feature = "structure-inference"), allow(dead_code))]
     require_report_start: bool,
+    #[cfg_attr(not(feature = "structure-inference"), allow(dead_code))]
     allow_hyphenated_sections: bool,
     exclusions: Vec<Exclusion>,
 }
@@ -134,6 +138,7 @@ impl Evidence {
 }
 
 /// A node inference reads, by its kind, label and span; `derive` numbers it.
+#[cfg(feature = "structure-inference")]
 fn labelled_node(kind: NodeKind, label: String, start: usize, end: usize) -> StructureNode {
     let mut node = StructureNode::new(
         String::new(),
