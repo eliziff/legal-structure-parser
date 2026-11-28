@@ -26,7 +26,7 @@ legal-citations.workspace = true
 legal-structure = { path = "..", default-features = false }
 legal-structure-model = { path = "../model" }
 # The markup readers a foreign decision is read with (src/foreign_case.rs).
-legal-structure-markup = { path = "../markup", optional = true }
+legal-structure-markup = { path = "../markup", default-features = false, features = ["tna", "govuk-et", "govinfo"], optional = true }
 legal-document-query = { path = "../query", optional = true }
 legal-citations = { workspace = true, optional = true }
 regex = "1.11"
