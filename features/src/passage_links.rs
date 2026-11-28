@@ -3,7 +3,9 @@
 //! legalSourceLinks.ts makes (buildLegalSourcePinpoint, citedPassageLink, and A2AJ Law Web's).
 
 use legal_structure::{provision_mark, NodeKind, DocumentQuery, DocumentStructure, TextFragmentPlan};
-use legal_document_query::{source_text_fragment_plan, TextFragmentPage};
+use legal_document_query::source_text_fragment_plan;
+#[cfg(feature = "courtlistener")]
+use legal_document_query::TextFragmentPage;
 use regex::Regex;
 use std::sync::OnceLock;
 use legal_citations::reference_names::{cited_names, read_citations, reference_name_ends};
@@ -12,8 +14,10 @@ use legal_citations::url::{
     publisher_glues_section_labels, publisher_may_repeat_passages, source_anchor_within, source_url,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "courtlistener")]
 use crate::courtlistener_page::{print_page, PrintedPage};
 use crate::quote_location::{QuoteBlockKind, QuoteLocation, QuoteSource};
+#[cfg(feature = "courtlistener")]
 pub use crate::courtlistener_page::{courtlistener_page_document, courtlistener_printed_renditions,CourtListenerAnchor, CourtListenerCluster, CourtListenerOpinion};
 
 /// A PDF of the source a reader may be sent to instead of its page.
@@ -204,11 +208,14 @@ pub fn host_passage_link(query: &DocumentQuery, structure: &DocumentStructure, r
 /// for it (`page`, its model from bulk data: courtlistener_quote_link). None for a quotation in no block, or a source
 /// with no page.
 pub fn quote_link(query: &DocumentQuery, structure: &DocumentStructure, canlii: Option<&str>, source: &LinkedSource,
-    page: Option<&CourtListenerPage>, found: &QuoteLocation, quote: &str) -> Option<String> {
+    #[cfg(feature = "courtlistener")] page: Option<&CourtListenerPage>, found: &QuoteLocation, quote: &str) -> Option<String> {
+    #[cfg(feature = "courtlistener")]
     if let Some(page) = page {
         let url = source.url.as_deref().filter(|url| !url.is_empty())?;
         return courtlistener_quote_link(page, url, found, quote).map(|link| link.target);
     }
+    #[cfg(not(feature = "courtlistener"))]
+    let _ = quote;
     let url = source.url.as_deref().filter(|url| !url.is_empty() && !found.text.is_empty())?;
     let label = found.labels.first().filter(|label| label.kind != QuoteBlockKind::PdfPage);
     let (kind, node) = match label.map(|label| label.kind) {
@@ -315,7 +322,7 @@ pub fn passage_link(query: &DocumentQuery, structure: &DocumentStructure, reques
 pub fn cited_passage_link(query: &DocumentQuery, structure: &DocumentStructure, url: &str, pinpoints: &[String])
     -> Option<String> {
     let url = source_url(url, None)?;
-    let Some(locator) = passage_locator(&url, pinpoints) else { return Some(url) };
+    let Some((locator, part)) = passage_locator(&url, pinpoints) else { return Some(url) };
     let section = locator.kind == "section";
     let (pdf, annotated) = (is_pdf_address(&url), publisher_annotates_legal_references(&url));
     if annotated {
@@ -327,7 +334,7 @@ pub fn cited_passage_link(query: &DocumentQuery, structure: &DocumentStructure, 
         .filter(|plan| plan.source_safe_complete && !plan.directives.is_empty());
     // A part the pinpoint names is painted or nothing is: the provision's opening block in its place would paint the
     // wrong part (measured 2026-10-18, 13 links).
-    let planned = match locator.part.as_deref() { Some(part) => plan(part), None => plan(&locator.label) };
+    let planned = match part.as_deref() { Some(part) => plan(part), None => plan(&locator.label) };
     Some(planned.map_or_else(|| url.clone(), |plan| append_directives(&url, &plan.directives)))
 }
 
@@ -349,6 +356,7 @@ pub fn law_web_link(query: &DocumentQuery, structure: &DocumentStructure, citati
 /// A case's page on CourtListener, read from its bulk data alone (courtlistener_page.rs prints it as CourtListener's code
 /// publishes it): the words the page prints (`text`, one line per block), which of them are page labels and note calls,
 /// and the places it can be linked at.
+#[cfg(feature = "courtlistener")]
 pub struct CourtListenerPage {
     page: TextFragmentPage,
     marks: Vec<(usize, usize)>,
@@ -364,6 +372,7 @@ pub struct CourtListenerPage {
 }
 
 /// A word a reader's text glues to the star page before it ("*504light", "*427a" stays a page): the word alone.
+#[cfg(feature = "courtlistener")]
 fn unglued_star(word: &str) -> &str {
     let Some(rest) = word.strip_prefix('*') else { return word };
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -373,6 +382,7 @@ fn unglued_star(word: &str) -> &str {
 
 /// A character's letters and digits as the page's words are matched: compatibility forms taken apart ("ﬀ" is "ff"),
 /// accents dropped, lowercased.
+#[cfg(feature = "courtlistener")]
 fn letter_keys(character: char, mut push: impl FnMut(char)) {
     unicode_normalization::char::decompose_compatible(character, |part| {
         if part.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(part) {
@@ -381,10 +391,12 @@ fn letter_keys(character: char, mut push: impl FnMut(char)) {
     });
 }
 
+#[cfg(feature = "courtlistener")]
 fn star_page(word: &str) -> bool {
     word.strip_prefix('*').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+#[cfg(feature = "courtlistener")]
 impl CourtListenerPage {
     /// The page of a case from its bulk data.
     pub fn new(cluster: &CourtListenerCluster) -> Self {
@@ -633,6 +645,7 @@ impl CourtListenerPage {
 /// place on the page): a finding first, then an exact one (score 0.98 or more), then where the judge's pinpoint sends a
 /// reader (cited), the passage above it, anywhere in a passage, the document; then the higher score, then the earlier
 /// opinion. The product (engine quote_locate_document) and the dev check (courtlistener-fragments) choose by it.
+#[cfg(feature = "courtlistener")]
 pub fn location_order(left: (usize, &QuoteLocation), right: (usize, &QuoteLocation)) -> std::cmp::Ordering {
     let tier = |location: &str| match location {
         "cited" => 0, "cited_parent" => 1, "uncited" => 2, "alternate" => 3, "uncited_document" => 4, "alternate_document" => 5, _ => 6,
@@ -651,6 +664,7 @@ pub fn location_order(left: (usize, &QuoteLocation), right: (usize, &QuoteLocati
 /// the planner aligns them itself); the page's anchor for the page the locator found them on, where the page prints it
 /// once, beside the fragment. A quotation the case does not hold gets no link; one the plan does not complete for, the
 /// page at its anchor.
+#[cfg(feature = "courtlistener")]
 pub fn courtlistener_quote_link(page: &CourtListenerPage, url: &str, found: &QuoteLocation, quote: &str) -> Option<PassageLink> {
     if found.location == "unmatched" || found.text.is_empty() {
         return None;

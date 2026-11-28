@@ -11,9 +11,9 @@ use legal_citations as _;
 pub mod http;
 #[cfg(feature = "foreign-case")]
 pub mod foreign_case;
-#[cfg(all(feature = "citator", feature = "document-query", feature = "canada"))]
+#[cfg(all(feature = "courtlistener", feature = "document-query", feature = "canada"))]
 mod courtlistener_page;
-#[cfg(all(feature = "citator", feature = "document-query"))]
+#[cfg(feature = "journals")]
 mod journal_titles;
 #[cfg(all(feature = "structure-inference", feature = "document-query"))]
 mod outline;
@@ -26,7 +26,7 @@ mod quote_location;
 #[cfg(feature = "document-query")]
 mod quote_verification;
 
-#[cfg(all(feature = "citator", feature = "document-query"))]
+#[cfg(feature = "journals")]
 pub use journal_titles::{
     journal_title_choice, journal_title_searches, JournalTitleHit, JournalTitleSearch,
 };
@@ -34,9 +34,13 @@ pub use journal_titles::{
 pub use outline::{document_outline, text_outline, OutlineEntry, OutlineKind};
 #[cfg(all(feature = "citator", feature = "document-query", feature = "canada"))]
 pub use passage_links::{
-    cited_passage_link, courtlistener_page_document, courtlistener_quote_link, location_order, courtlistener_printed_renditions, decisia_index, decisia_markup_pdf, decisia_pdf, host_passage_link, host_source_url, law_web_link, on_host, passage_link,
-    quote_link, source_link, CourtListenerAnchor, CourtListenerCluster, CourtListenerOpinion, CourtListenerPage,
-    LinkedSource, PassageLink, PassageLinkRequest, SourceLinkRequest, SourceLocator, VerifiedPdf,
+    cited_passage_link, decisia_index, decisia_markup_pdf, decisia_pdf, host_passage_link, host_source_url, law_web_link, on_host, passage_link,
+    quote_link, source_link, LinkedSource, PassageLink, PassageLinkRequest, SourceLinkRequest, SourceLocator, VerifiedPdf,
+};
+#[cfg(all(feature = "courtlistener", feature = "document-query", feature = "canada"))]
+pub use passage_links::{
+    courtlistener_page_document, courtlistener_printed_renditions, courtlistener_quote_link, location_order,
+    CourtListenerAnchor, CourtListenerCluster, CourtListenerOpinion, CourtListenerPage,
 };
 #[cfg(all(feature = "structure-inference", feature = "document-query"))]
 pub use printed_statute::statute_currency;
