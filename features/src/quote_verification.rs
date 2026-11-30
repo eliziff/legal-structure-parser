@@ -365,7 +365,7 @@ pub struct CitedParagraphs {
 #[cfg(feature = "citator")]
 pub fn cited_paragraphs(text: &str) -> Result<Vec<CitedParagraphs>, String> {
     use legal_citations::{api, OffsetUnit, Options, PinpointKind};
-    let request = api::ExtractRequest { text: text.to_owned(), markup_text: None,
+    let request = api::ExtractRequest { text: text.to_owned(),
         options: Options { resolve: false, ..Options::default() }, offset_unit: OffsetUnit::Utf16 };
     let quoted = marked_quotes(text);
     Ok(api::extract(&request).map_err(|error| error.to_string())?.citations.into_iter()

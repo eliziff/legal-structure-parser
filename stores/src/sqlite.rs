@@ -23,6 +23,29 @@ pub fn forget() {
     connections().clear();
 }
 
+/// Checks whether `path` is a readable read-only SQLite database with no views. Returns `None` when valid, or a
+/// short refusal reason suffix when invalid or defining views.
+pub fn validate_readonly(path: &Path) -> Option<String> {
+    let Ok(connection) = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Some(": it is not a SQLite database, or it is damaged".to_owned());
+    };
+    if connection.execute_batch("PRAGMA trusted_schema = OFF;").is_err() {
+        return Some(": it is not a SQLite database, or it is damaged".to_owned());
+    }
+    match connection.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'view' LIMIT 1",
+        [],
+        |_| Ok(()),
+    ) {
+        Ok(()) => Some(": it defines views".to_owned()),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(_) => Some(": it is not a SQLite database, or it is damaged".to_owned()),
+    }
+}
+
 /// A SQLite failure as the engine reports one.
 pub fn sql(error: rusqlite::Error) -> String {
     error.to_string()

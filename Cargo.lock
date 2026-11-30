@@ -193,14 +193,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diff-match-patch-rs"
-version = "0.5.1"
-dependencies = [
- "chrono",
- "percent-encoding",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -574,7 +566,6 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "chrono",
- "diff-match-patch-rs",
  "fancy-regex",
  "flate2",
  "legal-citations-model",
@@ -583,7 +574,6 @@ dependencies = [
  "num-bigint",
  "regex",
  "roxmltree",
- "scraper",
  "serde",
  "serde_json",
  "sha2",
@@ -599,6 +589,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "legal-grammar",
+ "legal-text",
  "serde_json",
  "unicode-normalization",
 ]
@@ -772,6 +763,9 @@ dependencies = [
 [[package]]
 name = "legal-text"
 version = "0.1.0"
+dependencies = [
+ "unicode-normalization",
+]
 
 [[package]]
 name = "libc"

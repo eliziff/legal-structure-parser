@@ -115,11 +115,11 @@ pub fn reporter_decision(text: &str) -> Option<ReporterDecision> {
     let name = citation.style.as_ref()?.text.trim().to_owned();
     let year = citation.fields.year_number?;
     let court = legal_citations::registry::registry().court(&citation.court.as_ref()?.id)?;
-    if !(court.jurisdiction == "ca" || court.jurisdiction.starts_with("ca-")) || court.neutral.is_empty() || name.is_empty() {
+    if !(court.jurisdiction() == "ca" || court.jurisdiction().starts_with("ca-")) || court.neutral().is_empty() || name.is_empty() {
         return None;
     }
     Some(ReporterDecision { name, year,
-        courts: court.neutral.iter().map(|code| code.to_uppercase()).collect() })
+        courts: court.neutral().iter().map(|code| code.to_uppercase()).collect() })
 }
 
 pub fn caselaw_citation_lookup_key(text: &str) -> Result<String, &'static str> {

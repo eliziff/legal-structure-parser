@@ -47,6 +47,30 @@ fn key_values(connection: &Connection, table: &str) -> CoreResult<HashMap<String
     rows.collect::<Result<_, _>>().map_err(sql)
 }
 
+#[derive(Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(optional_fields = nullable))]
+#[serde(rename_all = "camelCase")]
+pub struct JournalIndexSource {
+    pub source_path: String,
+    pub source_size: Option<String>,
+    pub source_mtime_ms: Option<String>,
+}
+
+/// Reads the recorded main database path, size, and mtime from a journals search index `meta` table.
+pub fn index_source(search_path: &Path) -> Option<JournalIndexSource> {
+    sqlite::read_unmapped(search_path, |index, _| {
+        let meta = key_values(index, "meta")?;
+        Ok(meta.get("source_path").cloned().map(|source_path| JournalIndexSource {
+            source_path,
+            source_size: meta.get("source_size").cloned(),
+            source_mtime_ms: meta.get("source_mtime_ms").cloned(),
+        }))
+    })
+    .ok()
+    .flatten()
+    .flatten()
+}
+
 /// The articles' database: as configured, else the shared one, else the one the search index was built from.
 pub fn database_path(stores: &JournalStores) -> CoreResult<PathBuf> {
     if let Some(configured) = &stores.configured {
