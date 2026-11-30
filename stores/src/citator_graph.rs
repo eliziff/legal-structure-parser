@@ -529,7 +529,7 @@ pub fn court_level(code: &str) -> Option<u8> {
     let surface = code.trim().to_uppercase();
     if surface.is_empty() { return None; }
     if let Some(level) = LEVELS.lock().unwrap().get(&surface) { return *level; }
-    let level = legal_citations::registry::registry().courts_by_surface(&surface).first().map(|court| court.level.rank());
+    let level = legal_citations::registry::registry().courts_by_surface(&surface).first().map(|court| court.level().rank());
     LEVELS.lock().unwrap().insert(surface, level);
     level
 }

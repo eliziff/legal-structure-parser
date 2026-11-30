@@ -260,14 +260,14 @@ fn coverage_row(record: &Value, doc_type: &'static str) -> Option<Option<Coverag
     let Some(dataset) = text("dataset").map(|dataset| dataset.to_uppercase()) else { return Some(None) };
     // A2AJ names a court by its neutral code ("FCA" is also Australia's Federal Court: A2AJ's courts are Canada's).
     let court = legal_citations::registry::registry().courts_by_surface(&dataset).into_iter()
-        .find(|court| court.jurisdiction == "ca" || court.jurisdiction.starts_with("ca-"));
-    let (jurisdiction_code, jurisdiction) = if doc_type == "laws" { collection_jurisdiction(&dataset)? } else { place(&court?.jurisdiction)? };
+        .find(|court| court.jurisdiction() == "ca" || court.jurisdiction().starts_with("ca-"));
+    let (jurisdiction_code, jurisdiction) = if doc_type == "laws" { collection_jurisdiction(&dataset)? } else { place(court?.jurisdiction())? };
     static NAMED_TRIBUNAL: LazyLock<regex::Regex> = LazyLock::new(||
         regex::Regex::new(r"(?i)(?-u:\b)(?:board|commissioner|division|reporter|tribunal)(?-u:\b)").expect("tribunal"));
     let description_en = text("description_en");
     let source_kind = if doc_type == "laws" {
         if dataset.starts_with("REGULATIONS-") { "regulation" } else { "legislation" }
-    } else if court.is_some_and(|court| court.level == legal_citations::registry::CourtLevel::Tribunal)
+    } else if court.is_some_and(|court| court.level() == legal_citations::registry::CourtLevel::Tribunal)
         || NAMED_TRIBUNAL.is_match(description_en.as_deref().unwrap_or_default()) {
         "tribunal"
     } else {
@@ -292,7 +292,7 @@ fn coverage_row(record: &Value, doc_type: &'static str) -> Option<Option<Coverag
 /// registry's; Canada's own laws and courts are "Federal" in A2AJ's lists.
 fn place(id: &str) -> Option<(String, String)> {
     match id.strip_prefix("ca-") {
-        Some(province) => Some((province.to_uppercase(), legal_citations::registry::registry().jurisdiction(id)?.name.en.clone())),
+        Some(province) => Some((province.to_uppercase(), legal_citations::registry::registry().jurisdiction(id)?.name().en.to_owned())),
         None => (id == "ca").then(|| ("FED".to_owned(), "Federal".to_owned())),
     }
 }

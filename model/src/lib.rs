@@ -39,6 +39,7 @@ mod authority;
 pub mod definitions;
 pub mod document;
 pub mod docx;
+pub mod headings;
 pub mod instrument;
 pub mod opinion;
 pub mod propositions;
@@ -60,6 +61,9 @@ pub use docx::{
     DocxAttachmentReference, DocxAttachmentReferenceStatus, DocxCrossReference,
     DocxCrossReferenceStatus, DocxNumberAnchor, DocxNumberingDuplicate, DocxNumberingGap,
     DocxNumberingResult, DocxStructureFacts,
+};
+pub use headings::{
+    classify_heading_series, is_canonical_top_heading, normalize_heading_hierarchy, HeadingSeries,
 };
 pub use instrument::{
     InstrumentContentsEntry, InstrumentContentsOutline, InstrumentContentsReading,

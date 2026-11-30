@@ -282,7 +282,7 @@ pub fn statute_urls(candidate: &StatuteCandidate, hits: &[StatuteHit]) -> Vec<St
         if hit.collection.as_deref().map(str::to_uppercase).as_deref() != Some(candidate.dataset.as_str())
             || !written.contains(&source_name(title)) { continue; }
         let cited = hit.citation.as_deref().unwrap_or("");
-        let Ok(parsed) = api::extract(&api::ExtractRequest { text: cited.to_owned(), markup_text: None,
+        let Ok(parsed) = api::extract(&api::ExtractRequest { text: cited.to_owned(),
             options: Options { resolve: false, ..Options::default() }, offset_unit: OffsetUnit::default() }) else { continue };
         let statutes = parsed.citations.iter().filter(|citation| citation.form == Form::Full && citation.authority == Authority::Statute)
             .collect::<Vec<_>>();
@@ -303,7 +303,7 @@ pub fn brief_reading(units: &[AuthorityTextUnit], split_tier: SplitTier, join_bo
     let BriefText { text, notes } = brief_text(units);
     let options = Options { resolve: false, notes: Some(notes.clone()), styles: Some(vec![CitationStyle::Mcgill, CitationStyle::Coal]),
         early_references: true, split_tier, ..Options::default() };
-    let extracted = api::extract(&api::ExtractRequest { text: text.clone(), markup_text: None, options, offset_unit: OffsetUnit::Utf16 })
+    let extracted = api::extract(&api::ExtractRequest { text: text.clone(), options, offset_unit: OffsetUnit::Utf16 })
         .map_err(|error| error.to_string())?;
     let digits = |value: &str| value.chars().filter(char::is_ascii_digit).collect::<String>();
     let own = file_number.map(digits).filter(|own| !own.is_empty());
@@ -314,8 +314,7 @@ pub fn brief_reading(units: &[AuthorityTextUnit], split_tier: SplitTier, join_bo
         let own_file = own.is_some() && citation.format == Some(Format::Docket)
             && !(titled && ["Order of", "Endorsement of"].iter().any(|words| citation.full_span.text.contains(words)))
             && citation.fields.docket.as_deref().map(digits) == own;
-        // A web address written with no title of a work before it points the reader to a site; it names no authority.
-        !own_file && !(citation.form == Form::Full && citation.authority == Authority::Webpage && !titled)
+        !own_file
     }).collect::<Vec<_>>();
     let BriefCitationOrder { units, starts, order } = brief_citation_order(units, &citations, join_bodies);
     let cases = citations.iter().filter(|citation| citation.form == Form::Full && matches!(citation.authority, Authority::Case | Authority::Unknown))

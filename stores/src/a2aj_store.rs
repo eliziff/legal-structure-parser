@@ -21,8 +21,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+pub mod install;
 pub mod lookup;
 pub mod remote;
+pub use install::ImportRow;
 
 /// What the host makes a reading into: its own document, which the store keeps while the host holds it, and which
 /// derives the reading's structure where it is first read.
