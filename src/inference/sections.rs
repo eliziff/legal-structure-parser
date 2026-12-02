@@ -98,8 +98,8 @@ pub(crate) fn compare_labels(left: &str, right: &str, fraction: bool) -> std::cm
         }
         match (a.digits, b.digits) {
             (Some(a_digits), Some(b_digits)) => {
-                let width = a_digits.len().max(b_digits.len());
                 let ordered = if fraction && a.separator == '.' {
+                    let width = a_digits.len().max(b_digits.len());
                     (0..width)
                         .map(|index| *a_digits.as_bytes().get(index).unwrap_or(&b'0'))
                         .cmp(
@@ -107,19 +107,9 @@ pub(crate) fn compare_labels(left: &str, right: &str, fraction: bool) -> std::cm
                                 .map(|index| *b_digits.as_bytes().get(index).unwrap_or(&b'0')),
                         )
                 } else {
-                    let a_digits = a_digits.trim_start_matches('0').as_bytes();
-                    let b_digits = b_digits.trim_start_matches('0').as_bytes();
-                    (0..width)
-                        .map(|index| {
-                            index
-                                .checked_sub(width - a_digits.len())
-                                .map_or(b'0', |index| a_digits[index])
-                        })
-                        .cmp((0..width).map(|index| {
-                            index
-                                .checked_sub(width - b_digits.len())
-                                .map_or(b'0', |index| b_digits[index])
-                        }))
+                    let a_trim = a_digits.trim_start_matches('0');
+                    let b_trim = b_digits.trim_start_matches('0');
+                    a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
                 };
                 if ordered != Equal {
                     return ordered;
@@ -158,15 +148,18 @@ pub(super) fn numeric_label(value: &str, markdown: bool) -> Option<(&str, usize)
         return None;
     }
     for _ in 0..3 {
-        // Saskatchewan prints its part-numbered sections with a non-breaking hyphen ("1‑3").
-        let Some(separator) = value[end..]
+        // Saskatchewan prints part-numbered sections with a non-breaking hyphen ("1‑3") or spaced hyphen ("6 - 4").
+        let pre_space = usize::from(value.as_bytes().get(end) == Some(&b' '));
+        let Some(separator) = value[end + pre_space..]
             .chars()
             .next()
-            .filter(|value| matches!(value, '.' | '-' | '\u{2010}' | '\u{2011}'))
+            .filter(|c| matches!(c, '.' | '-' | '\u{2010}' | '\u{2011}') && (pre_space == 0 || *c != '.'))
         else {
             break;
         };
-        let digits = bytes[end + separator.len_utf8()..]
+        let after_sep = end + pre_space + separator.len_utf8();
+        let post_space = if separator != '.' && value.as_bytes().get(after_sep) == Some(&b' ') { 1 } else { 0 };
+        let digits = bytes[after_sep + post_space..]
             .iter()
             .take(8)
             .take_while(|byte| byte.is_ascii_digit())
@@ -174,7 +167,7 @@ pub(super) fn numeric_label(value: &str, markdown: bool) -> Option<(&str, usize)
         if digits == 0 {
             break;
         }
-        end += digits + separator.len_utf8();
+        end = after_sep + post_space + digits;
     }
     end += bytes[end..]
         .iter()
@@ -295,7 +288,7 @@ pub(super) fn section_mark(
                 || (spaces > 0
                     && bare_content_starts(content)
                     && !cached_regex!(GROUPED, r"^\d{3}(?:[^\d]|$)").is_match(content))
-                || (spaces == 0 && content.starts_with('('))
+                || (spaces == 0 && repeated_subsection(content))
         }
         SectionFamily::DotTerm => {
             !content.is_empty()
@@ -313,7 +306,7 @@ pub(super) fn section_mark(
     {
         return None;
     }
-    let label = label.replace(['\u{2010}', '\u{2011}'], "-");
+    let label = label.replace(['\u{2010}', '\u{2011}'], "-").replace(' ', "");
     Some(SectionMark {
         style: section_style(&label, trailing),
         label,
@@ -394,9 +387,14 @@ pub(super) fn collect_section_families(
     let mut contents = HashSet::new();
     let mut run_start = 0;
     let counts_from_one = |run: &[(usize, usize)]| {
-        run.iter()
-            .enumerate()
-            .all(|(offset, (_, mark))| result[0][*mark].label == (offset + 1).to_string())
+        run.iter().enumerate().all(|(offset, (_, mark))| {
+            let label = result[0][*mark].label.as_str();
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes[0] != b'0'
+                && bytes.iter().all(u8::is_ascii_digit)
+                && label.parse::<usize>() == Ok(offset + 1)
+        })
     };
     for index in 1..=number_only.len() {
         if index < number_only.len() && number_only[index].0 == number_only[index - 1].0 + 1 {
@@ -1076,6 +1074,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
     // (`seen`, `last`: the replacement text has printed a number of its own, and its last. The Act's own next number ends
     // it, once the replacement has printed one and where it does not go on with the replacement's own count.)
     let (mut replacing, mut outer, mut seen, mut last, mut quoted) = (false, 0u32, false, None::<u32>, None::<bool>);
+    let mut seen_labels: HashSet<&str> = HashSet::new();
     for (index, line) in source.iter().enumerate() {
         let (lead, value) = trimmed(line);
         if amend {
@@ -1149,6 +1148,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
             .is_some_and(|(kind, ..)| matches!(kind, "schedule" | "exhibit" | "annex" | "appendix"))
         {
             segments.push(Vec::new());
+            seen_labels.clear();
             continue;
         }
         // ("Section 5." names its number by its word.)
@@ -1192,6 +1192,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
             // (Its "1." within twelve lines of the title: an enacting formula and a short title between, no section's body.)
             if whole == 1 && standing > whole && index - title_at <= 12 {
                 segments.push(Vec::new());
+                seen_labels.clear();
                 titled_segments.push(segments.len() - 1);
                 // TEMP diagnostic (remove before landing; prints only with LEGALPDF_DEBUG_GAPS set).
                 if std::env::var_os("LEGALPDF_DEBUG_GAPS").is_some() {
@@ -1201,7 +1202,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
         }
         let segment = segments.last_mut().unwrap();
         // "5(2)" under "5(1)" is its section's subsection.
-        if subsection.is_some_and(|number| number != "1") && segment.iter().any(|other| other.label == label) {
+        if subsection.is_some_and(|number| number != "1") && seen_labels.contains(label) {
             continue;
         }
         let digits = label.trim_end_matches(|c: char| c.is_ascii_uppercase());
@@ -1214,6 +1215,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
         if amend && key.0[1] == 0 {
             outer = key.0[0];
         }
+        seen_labels.insert(label);
         segment.push(Number { line: index, lead, label, form, at: word + at, key, runs: 20, alone });
     }
     for segment in &mut segments {
@@ -1232,10 +1234,11 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
         let mut best: Vec<f64> = numbers.iter().map(weight).collect();
         let mut from: Vec<Option<usize>> = vec![None; numbers.len()];
         for j in 0..numbers.len() {
+            let wj = best[j];
             // (A number counts on from one of the few thousand numbers before it: a bound on the reading's work.)
             for i in j.saturating_sub(4096)..j {
                 if numbers[i].key < numbers[j].key && numbers[j].key.0[0] - numbers[i].key.0[0] <= 30 {
-                    let score = best[i] + weight(&numbers[j]);
+                    let score = best[i] + wj;
                     if score > best[j] + 1e-9 || (score - best[j]).abs() <= 1e-9 && from[j].is_some() {
                         (best[j], from[j]) = (score, Some(i));
                     }
@@ -1378,50 +1381,63 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
                     found = tried;
                 }
             }
-            // (TEMP lever "count-gap-one": one number missing and no line naming it, the one line of the gap that opens on a
-            // short mark, its stops, and a capital: "Be. Whereas" for 35, "%. Whosoever" for 5, "aig." for 219. Never a
-            // saint's, a statute's or a section's abbreviation, nor a sentence going on in lower case.)
+            // (TEMP lever "count-gap-one" and "count-gap-k": lines inside a missing-section gap opening on a short mark,
+            // stops, and a capital: "Be. Whereas" for 35, "%. Whosoever" for 5, "aig." for 219; never an abbreviation
+            // or continuation in lowercase, nor a subsection "(2)." under count-gap-k.)
+            let gap_mark_re = || cached_regex!(GAP_MARK, "^[^\\p{L}\\p{N}\\s]{0,3}\\s?\\S{1,5}?[.,;:]+\\s+[\"\u{201c}\u{2018}(]?\\p{Lu}");
+            let gap_at_content = |value: &str| {
+                cached_regex!(GAP_MARK_AT, r"^[^\p{L}\p{N}\s]{0,3}\s?\S{1,5}?[.,;:]+\s+")
+                    .find(value)
+                    .map_or(0, |found| found.end())
+            };
+            let gap_is_bad = |value: &str, multi: bool| {
+                (multi && cached_regex!(GAP_K_SUB, r"^\(\s*\d").is_match(value))
+                    || cached_regex!(GAP_BAD, r"^\W{0,3}(?:St|R\.?\s?S|BR|Sec|Art|Chap)\b").is_match(value)
+                    || cached_regex!(GAP_LOWER, r"^\W{0,3}\p{Ll}").is_match(value)
+                        && !if multi {
+                            cached_regex!(GAP_SHORT_2, r"^\W{0,3}\p{Ll}{1,2}[.,]").is_match(value)
+                        } else {
+                            cached_regex!(GAP_SHORT_3, r"^\W{0,3}\p{Ll}{1,3}[.,]").is_match(value)
+                        }
+            };
             if one_gap && missing == 1 && found.is_empty() {
-                let mark_re = cached_regex!(GAP_ONE, "^[^\\p{L}\\p{N}\\s]{0,3}\\s?\\S{1,5}?[.,;:]+\\s+[\"\u{201c}\u{2018}(]?\\p{Lu}");
-                let bad = |value: &str| {
-                    cached_regex!(GAP_ONE_BAD, r"^\W{0,3}(?:St|R\.?\s?S|BR|Sec|Art|Chap)\b").is_match(value)
-                        || cached_regex!(GAP_ONE_LOWER, r"^\W{0,3}\p{Ll}").is_match(value)
-                            && !cached_regex!(GAP_ONE_SHORT, r"^\W{0,3}\p{Ll}{1,3}[.,]").is_match(value)
-                };
-                let mut lines = window.iter().enumerate().filter(|(_, (_, _, value))| !bad(value) && mark_re.is_match(value));
+                let mark_re = gap_mark_re();
+                let mut lines = window
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, value))| !gap_is_bad(value, false) && mark_re.is_match(value));
                 if let (Some((at, &(_, _, value))), None) = (lines.next(), lines.next()) {
-                    let content = cached_regex!(GAP_ONE_AT, r"^[^\p{L}\p{N}\s]{0,3}\s?\S{1,5}?[.,;:]+\s+").find(value).map_or(0, |found| found.end());
-                    found.push((0, at, content));
+                    found.push((0, at, gap_at_content(value)));
                 }
             }
-            // (TEMP lever "count-gap-k": two to four numbers missing and no line naming one, the gap's lines that open on a
-            // short mark, its stops and a capital (as count-gap-one reads them; never a subsection's "(2)."): as many as the
-            // numbers missing, each names the next in turn; else a mark recognition garbled before its last figures, "£0."
-            // or "#6.", names the one missing number ending in them.)
             if (2..=4).contains(&missing)
                 && found.is_empty()
                 && legal_structure_model::lever("count-gap-k")
             {
-                let mark_re = cached_regex!(GAP_K, "^[^\\p{L}\\p{N}\\s]{0,3}\\s?\\S{1,5}?[.,;:]+\\s+[\"\u{201c}\u{2018}(]?\\p{Lu}");
-                let bad = |value: &str| {
-                    cached_regex!(GAP_K_SUB, r"^\(\s*\d").is_match(value)
-                        || cached_regex!(GAP_K_BAD, r"^\W{0,3}(?:St|R\.?\s?S|BR|Sec|Art|Chap)\b").is_match(value)
-                        || cached_regex!(GAP_K_LOWER, r"^\W{0,3}\p{Ll}").is_match(value)
-                            && !cached_regex!(GAP_K_SHORT, r"^\W{0,3}\p{Ll}{1,2}[.,]").is_match(value)
-                };
-                let at_content = |value: &str| cached_regex!(GAP_K_AT, r"^[^\p{L}\p{N}\s]{0,3}\s?\S{1,5}?[.,;:]+\s+").find(value).map_or(0, |found| found.end());
-                let marked: Vec<(usize, &str)> = window.iter().enumerate()
-                    .filter(|(_, (_, _, value))| !bad(value) && mark_re.is_match(value))
+                let mark_re = gap_mark_re();
+                let marked: Vec<(usize, &str)> = window
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, value))| !gap_is_bad(value, true) && mark_re.is_match(value))
                     .map(|(at, &(_, _, value))| (at, value))
                     .collect();
+                fn leading_token(value: &str) -> Option<&str> {
+                    cached_regex!(GAP_K_TOKEN, r"^(\S{1,8}?)[.,;:]+\s")
+                        .captures(value)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str())
+                }
                 // (A mark printed wholly in figures names its own number: "4." in a gap of 23 and 24 is a list's item.)
-                let legible = |n: usize, value: &str| cached_regex!(GAP_K_WHOLE, r"^(\S{1,8}?)[.,;:]+\s").captures(value).and_then(|c| c.get(1)).is_some_and(|token| token.as_str().bytes().all(|b| b.is_ascii_digit()) && token.as_str() != out[n]);
+                let legible = |n: usize, value: &str| {
+                    leading_token(value)
+                        .is_some_and(|token| token.bytes().all(|b| b.is_ascii_digit()) && token != out[n])
+                };
                 if marked.len() == missing && !marked.iter().enumerate().any(|(n, &(_, value))| legible(n, value)) {
-                    found.extend(marked.iter().enumerate().map(|(n, &(at, value))| (n, at, at_content(value))));
+                    found.extend(marked.iter().enumerate().map(|(n, &(at, value))| (n, at, gap_at_content(value))));
                 } else {
                     let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
                     for &(at, value) in &marked {
-                        let Some(token) = cached_regex!(GAP_K_TOKEN, r"^(\S{1,8}?)[.,;:]+\s").captures(value).map(|c| c.get(1).map_or("", |m| m.as_str())) else { continue };
+                        let Some(token) = leading_token(value) else { continue };
                         // (A token opening on a quotation mark is quoted matter running on, "“9, The Chief Justice", no number.)
                         if token.starts_with(['"', '\u{201c}', '\u{2018}', '\u{ab}']) {
                             continue;
@@ -1432,7 +1448,7 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
                         }
                         let named: Vec<usize> = (0..missing).filter(|&n| out[n].ends_with(tail) && out[n] != tail).collect();
                         if let [n] = named[..] {
-                            pairs.push((n, at, at_content(value)));
+                            pairs.push((n, at, gap_at_content(value)));
                         }
                     }
                     for &(n, at, content) in &pairs {
