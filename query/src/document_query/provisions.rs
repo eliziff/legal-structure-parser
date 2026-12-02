@@ -393,6 +393,61 @@ impl DocumentQuery {
     /// runs from its first provision through its last, unless a provision is itself numbered so ("1-2"): its dash is
     /// the one both ends are found at; with `ranges` unset, a locator names one provision. A label the body prints
     /// twice is ambiguous, as is a range whose last provision is printed before its first.
+    /// Fallback for numbered sections missed by the section spine (short regulations, hanging-indent ListItems, or
+    /// prose-classified sections in AB/SK/etc.), preferring body prose over short TOC entries.
+    fn fallback_section_node(&self, document: &DocumentStructure, locator: &str, scope: Option<(usize, usize)>) -> Option<usize> {
+        let bare = match section_locator(locator) {
+            Some(SectionLocator::Section(label)) => label,
+            _ => return None,
+        };
+        if bare.contains('(') || !bare.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        let wanted = format!("sec{bare}");
+        let in_scope = |start: usize| scope.is_none_or(|(s, e)| start >= s && start < e);
+        let text = self.source_text(document);
+        // 1. Exact ListItem label match (e.g. short 1-2 section regulations, AB/SK hanging-indent sections).
+        let list_hits: Vec<usize> = document.nodes.iter().enumerate()
+            .filter(|(_, n)| n.kind == NodeKind::ListItem && in_scope(n.range.start)
+                && n.label.as_deref().is_some_and(|l| section_alias(l) == wanted))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !list_hits.is_empty() {
+            return list_hits.into_iter().max_by_key(|&idx| document.nodes[idx].range.end.saturating_sub(document.nodes[idx].range.start));
+        }
+        // 2. Non-Page/non-Heading node containing a line opening with `<bare>` (or SK spaced hyphen `6 - 4`).
+        let spaced = bare.contains('-').then(|| bare.replace('-', " - "));
+        let matches_line = |line: &str| -> bool {
+            let trimmed = line.trim_start();
+            if trimmed.contains("...") || trimmed.contains(". . .") {
+                return false;
+            }
+            let rest = trimmed.strip_prefix(bare.as_str())
+                .or_else(|| spaced.as_deref().and_then(|sp| trimmed.strip_prefix(sp)));
+            let Some(rest) = rest else { return false };
+            let rest = rest.strip_prefix('.').unwrap_or(rest);
+            rest.is_empty()
+                || rest.starts_with('(')
+                || rest.chars().next().is_some_and(char::is_whitespace)
+                    && rest.trim_start().chars().next().is_none_or(|c| c.is_uppercase() || "([\"“«".contains(c))
+        };
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, n) in document.nodes.iter().enumerate() {
+            if matches!(n.kind, NodeKind::Page | NodeKind::Heading) || !in_scope(n.range.start) {
+                continue;
+            }
+            let len = n.range.end.saturating_sub(n.range.start);
+            if len < bare.len() + 2 {
+                continue;
+            }
+            let Some(slice) = text.slice_utf16(n.range.start..n.range.end.min(n.range.start + 600)) else { continue };
+            if slice.lines().take(6).any(matches_line) && best.is_none_or(|(_, blen)| len > blen) {
+                best = Some((idx, len));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
     pub fn provisions(&self, document: &DocumentStructure, kind: &str, locator: &str, end: Option<&str>, instrument: Option<&str>,
         ranges: bool) -> Provisions {
         let order = self.provision_order(document);
@@ -412,6 +467,11 @@ impl DocumentQuery {
         if sections.is_empty()
             || kind != "section" && !container
                 && !sections.iter().any(|&index| document.nodes[index].locator_kind.as_deref() == Some(kind)) {
+            if kind == "section" && end.is_none() {
+                if let Some(idx) = self.fallback_section_node(document, locator, scope) {
+                    return Provisions::Found { order: vec![idx], first: 0, last: 0 };
+                }
+            }
             return Provisions::Unavailable;
         }
         let names = self.provision_index.names.get_or_init(|| Names::of(document, order));
@@ -554,7 +614,7 @@ impl DocumentQuery {
             }
             named
         };
-        let (first, last) = match end.filter(|end| ranges && !end.is_empty()) {
+        let (mut first, mut last) = match end.filter(|end| ranges && !end.is_empty()) {
             Some(end) => (named(locator), named(end)),
             None => {
                 let whole = named(locator);
@@ -565,6 +625,28 @@ impl DocumentQuery {
                 if whole.is_empty() && ranges { dashed().unwrap_or_default() } else { (whole.clone(), whole) }
             }
         };
+        // Disambiguate TOC/Schedule vs Body when multiple sections share the same number.
+        if first.len() > 1 {
+            if let Some(own) = main_count(&first) {
+                first = vec![own];
+                if end.is_none() { last = vec![own]; }
+            } else if end.is_none() {
+                let non_sched: Vec<usize> = first.iter().copied().filter(|&at| !scheduled(&document.nodes[sections[at]])).collect();
+                let pool = if non_sched.is_empty() { &first } else { &non_sched };
+                if let Some(&best) = pool.iter().max_by_key(|&&at| {
+                    let n = &document.nodes[sections[at]];
+                    n.range.end.saturating_sub(n.range.start)
+                }) {
+                    first = vec![best];
+                    last = vec![best];
+                }
+            }
+        }
+        if last.len() > 1 {
+            if let Some(own) = main_count(&last) {
+                last = vec![own];
+            }
+        }
         if first.len() > 1 || last.len() > 1 || first.first().zip(last.first()).is_some_and(|(first, last)| first > last) {
             let mut matches: Vec<usize> = Vec::new();
             for &at in first.iter().chain(&last) {
@@ -589,17 +671,17 @@ impl DocumentQuery {
                         .map(|(pos, _)| pos)
                         .collect();
                     if let (Some(&c_first), Some(&c_last)) = (child_positions.first(), child_positions.last()) {
-                        return Provisions::Found { order: sections.to_vec(), first: c_first, last: c_last };
+                        let spanned: HashSet<&str> = sections[c_first..=c_last].iter().map(|&idx| document.nodes[idx].id.as_str()).collect();
+                        let mut span: Vec<usize> = sections[c_first..=c_last].iter().copied()
+                            .filter(|&idx| document.nodes[idx].parent_id.as_deref().is_none_or(|p| !spanned.contains(p)))
+                            .collect();
+                        if span.is_empty() { span.push(sections[c_first]); }
+                        span.truncate(16);
+                        let last = span.len() - 1;
+                        return Provisions::Found { order: span, first: 0, last };
                     }
-                    // Some provincial PDFs (AB, SK) classify hanging-indent numbered sections as ListItem nodes.
-                    let list_hits: Vec<usize> = document.nodes.iter().enumerate()
-                        .filter(|(_, n)| n.kind == NodeKind::ListItem
-                            && scope.is_none_or(|(s, e)| n.range.start >= s && n.range.start < e)
-                            && n.label.as_deref().is_some_and(|l| section_alias(l) == wanted))
-                        .map(|(idx, _)| idx)
-                        .collect();
-                    if list_hits.len() == 1 {
-                        return Provisions::Found { order: list_hits, first: 0, last: 0 };
+                    if let Some(idx) = self.fallback_section_node(document, locator, scope) {
+                        return Provisions::Found { order: vec![idx], first: 0, last: 0 };
                     }
                 }
             }
