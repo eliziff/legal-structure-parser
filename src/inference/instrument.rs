@@ -612,6 +612,7 @@ impl StructureState {
 pub(super) fn repeated_subsection(rest: &str) -> bool {
     fn subsection(value: &str) -> Option<&str> {
         value
+            .trim_start_matches([' ', '\t'])
             .strip_prefix('(')
             .and_then(|value| value.split_once(')'))
             .filter(|(token, _)| {
@@ -619,12 +620,13 @@ pub(super) fn repeated_subsection(rest: &str) -> bool {
                     && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
             })
             .map(|(_, text)| text)
-            // (A marginal note may run into the number: "50.4(9)Extension of time".)
-            .filter(|text| text.starts_with([' ', '\t']) || text.starts_with(char::is_uppercase))
+            // (A marginal note may run into the number: "50.4(9)Extension of time", or a standalone NB line "178(2)".)
+            .filter(|text| text.trim().is_empty() || text.starts_with([' ', '\t']) || text.starts_with(char::is_uppercase))
     }
     subsection(rest).is_some_and(|text| {
-        text.trim_start()
-            .starts_with(|c: char| c.is_uppercase() || "[\u{201c}\"\u{ab}".contains(c))
+        let trimmed = text.trim_start();
+        trimmed.is_empty()
+            || trimmed.starts_with(|c: char| c.is_uppercase() || "[\u{201c}\"\u{ab}".contains(c))
             || [" to ", " and "]
                 .into_iter()
                 .filter_map(|joint| text.strip_prefix(joint))
@@ -691,9 +693,9 @@ pub(super) fn enumerated_children(
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let line = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = line.trim_start_matches(instrument_space);
-        // A subsection may repeat its section's number, as Manitoba prints "33(2) The ...".
+        // A subsection may repeat its section's number, as Manitoba prints "33(2) The ..." or NB prints "178(2)\n".
         let trimmed = (kind == "section")
-            .then(|| trimmed.strip_prefix(root))
+            .then(|| trimmed.strip_prefix(root).map(|rest| rest.trim_start_matches([' ', '\t'])))
             .flatten()
             .filter(|rest| numbered && line_start != range.start && repeated_subsection(rest))
             .unwrap_or(trimmed);

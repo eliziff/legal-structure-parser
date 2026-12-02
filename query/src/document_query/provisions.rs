@@ -34,9 +34,9 @@ pub(super) struct ProvisionIndex {
     translations: OnceLock<(Vec<usize>, Names)>,
     /// The names of the sections the query serves (`DocumentQuery::served`).
     served: OnceLock<Names>,
-    /// Each heading's start, its title's words and whether it is an Act's title, in the order the text prints them, and
-    /// how many Acts' titles the headings print (`instrument_scope`).
-    headings: OnceLock<(Vec<(usize, Vec<String>, bool)>, usize)>,
+    /// Each heading's start, its title's words, whether it is an Act's title, and whether it opens a Part,
+    /// in the order the text prints them, plus how many distinct Acts' titles the headings print (`instrument_scope`).
+    headings: OnceLock<(Vec<(usize, Vec<String>, bool, bool)>, usize)>,
     /// The spans a schedule's title opens ("SCHEDULE 1", "ANNEX B": the "schedule-own" lever's).
     titled: OnceLock<Vec<(usize, usize)>>,
     /// Each node's index by its id: the first node of an id.
@@ -272,16 +272,27 @@ impl DocumentQuery {
                 !text.chars().any(char::is_lowercase) && words.iter().any(|word| word == "ACT" || word == "LOI")
                     && words.last().is_some_and(|year| year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()))
             };
+            let part_title = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).take(2)
+                    .any(|word| word.eq_ignore_ascii_case("PART") || word.eq_ignore_ascii_case("PARTIE"))
+            };
             let acts = headings.iter().filter(|(_, text)| act_title(text)).map(|(_, text)| title_words(text)).collect::<HashSet<_>>().len();
-            (headings.into_iter().map(|(start, text)| (start, title_words(&text), act_title(&text))).collect(), acts)
+            (headings.into_iter().map(|(start, text)| (start, title_words(&text), act_title(&text), part_title(&text))).collect(), acts)
         });
+        let (at, &(start, ref matched_words, _, matched_part)) = headings.iter().enumerate().rev()
+            .find(|(_, (_, words, _, _))| *words == wanted)
+            .or_else(|| headings.iter().enumerate().rev()
+                .find(|(_, (_, words, _, _))| words.len() >= wanted.len() && words.windows(wanted.len()).any(|window| window == wanted)))?;
+        let in_part = matched_part || headings.get(at.wrapping_sub(1)).is_some_and(|(_, _, _, part)| *part);
         if *acts < 2 {
             return None;
         }
-        let (at, (start, _, _)) = headings.iter().enumerate().rev().find(|(_, (_, words, _))| *words == wanted)?;
-        let end = headings[at + 1..].iter().find(|(_, words, act)| *act && *words != wanted)
-            .map_or(usize::MAX, |(end, _, _)| *end);
-        Some((*start, end))
+        let end = headings[at + 1..].iter()
+            .find(|(_, words, act, part)| (*act || (in_part && *part)) && *words != wanted && words != matched_words)
+            .map_or(usize::MAX, |(end, _, _, _)| *end);
+        // Ignore a trailing mention (e.g. in consequential amendments or a TOC) that holds no sections of its own.
+        let has_section = document.nodes.iter().any(|n| n.kind == NodeKind::Section && n.range.start >= start && n.range.start < end);
+        has_section.then_some((start, end))
     }
 
     /// The document's provisions, in the order its text prints them: each section the query serves (labelled) and each
@@ -564,6 +575,34 @@ impl DocumentQuery {
             return Provisions::Ambiguous(matches);
         }
         let (Some(&first), Some(&last)) = (first.first(), last.first()) else {
+            // If a bilingual document's primary column missed a section, fall back to its parallel translation column.
+            if end.is_none() {
+                if let Some(index) = self.translated_provision(document, kind, locator, None) {
+                    return Provisions::Found { order: vec![index], first: 0, last: 0 };
+                }
+                // If a parent section node was omitted while its direct children ("2(1)", "2(a)") are present, span them.
+                if !locator.contains('(') && kind == "section" {
+                    let wanted = section_alias(locator);
+                    let prefix = format!("{wanted}(");
+                    let child_positions: Vec<usize> = sections.iter().enumerate()
+                        .filter(|(_, &idx)| document.nodes[idx].fragment().is_some_and(|f| section_alias(&f).starts_with(&prefix)))
+                        .map(|(pos, _)| pos)
+                        .collect();
+                    if let (Some(&c_first), Some(&c_last)) = (child_positions.first(), child_positions.last()) {
+                        return Provisions::Found { order: sections.to_vec(), first: c_first, last: c_last };
+                    }
+                    // Some provincial PDFs (AB, SK) classify hanging-indent numbered sections as ListItem nodes.
+                    let list_hits: Vec<usize> = document.nodes.iter().enumerate()
+                        .filter(|(_, n)| n.kind == NodeKind::ListItem
+                            && scope.is_none_or(|(s, e)| n.range.start >= s && n.range.start < e)
+                            && n.label.as_deref().is_some_and(|l| section_alias(l) == wanted))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if list_hits.len() == 1 {
+                        return Provisions::Found { order: list_hits, first: 0, last: 0 };
+                    }
+                }
+            }
             return Provisions::NotFound;
         };
         if first == last {
@@ -576,5 +615,44 @@ impl DocumentQuery {
             .collect();
         let last = span.len() - 1;
         Provisions::Found { order: span, first: 0, last }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legal_structure_model::{Derivation, DocumentStructure, NodeKind, ScalarRange, StructureNode};
+
+    #[test]
+    fn instrument_scope_matches_charter_under_part_i_heading() {
+        let parts = [
+            ("CONSTITUTION ACT, 1867", NodeKind::Heading, None),
+            ("8. The fixing of Salaries.", NodeKind::Section, Some("8")),
+            ("CONSTITUTION ACT, 1982", NodeKind::Heading, None),
+            ("PART I\nCanadian Charter of Rights and Freedoms", NodeKind::Heading, None),
+            ("8 Everyone has the right to be secure against unreasonable search or seizure.", NodeKind::Section, Some("8")),
+            ("PART II\nRights of the Aboriginal Peoples of Canada", NodeKind::Heading, None),
+            ("35 Existing aboriginal and treaty rights.", NodeKind::Section, Some("35")),
+        ];
+        let mut text = String::new();
+        let mut nodes = Vec::new();
+        for (idx, &(part, kind, label)) in parts.iter().enumerate() {
+            let start = text.encode_utf16().count();
+            text.push_str(part);
+            text.push('\n');
+            let end = text.encode_utf16().count();
+            let mut node = StructureNode::new(format!("n{idx}"), kind, ScalarRange { start, end }, "o", Derivation::Native, None);
+            node.label = label.map(str::to_owned);
+            nodes.push(node);
+        }
+        let mut doc = DocumentStructure::new("doc".into(), "test", text, "o");
+        doc.nodes = nodes;
+        let query = DocumentQuery::default();
+        let Provisions::Found { order, first, last } = query.provisions(&doc, "section", "8", None, Some("Canadian Charter of Rights and Freedoms"), true) else {
+            panic!("expected Charter s. 8 to resolve inside Part I");
+        };
+        assert_eq!(first, last);
+        assert!(doc.nodes[order[first]].id == "n4", "got {}", doc.nodes[order[first]].id);
+        assert!(matches!(query.provisions(&doc, "section", "35", None, Some("Canadian Charter of Rights and Freedoms"), true), Provisions::NotFound));
     }
 }
