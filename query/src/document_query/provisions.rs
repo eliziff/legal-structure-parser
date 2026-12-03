@@ -381,10 +381,15 @@ impl DocumentQuery {
         // (TEMP lever "printings-near": of several, the translation printed nearest the body's own printing, as a
         // parallel instrument sets each provision beside or after its original: "3 La présente loi lie" beside "3 This
         // Act is binding", not a schedule's "3 L'Acte du Grand Tronc".)
-        let near = near.filter(|_| legal_structure_model::lever("printings-near"))?;
-        let distance = |index: usize| document.nodes[index].range.start.abs_diff(near);
-        let best = named.iter().copied().min_by_key(|&index| distance(index))?;
-        (named.iter().filter(|&&index| distance(index) == distance(best)).count() == 1).then_some(best)
+        if let Some(near) = near.filter(|_| legal_structure_model::lever("printings-near")) {
+            let distance = |index: usize| document.nodes[index].range.start.abs_diff(near);
+            let best = named.iter().copied().min_by_key(|&index| distance(index))?;
+            return (named.iter().filter(|&&index| distance(index) == distance(best)).count() == 1).then_some(best);
+        }
+        named.iter().copied().max_by_key(|&idx| {
+            let n = &document.nodes[idx];
+            n.range.end.saturating_sub(n.range.start)
+        })
     }
 
     /// The provisions `locator` (through `end`, where a range is asked for) names among those of `kind`, within the
