@@ -1273,17 +1273,26 @@ pub(super) fn counted_spine(text: &ScalarText<'_>, source: &[Line<'_>], rules: C
         };
         let mut best: Vec<f64> = numbers.iter().map(weight).collect();
         let mut from: Vec<Option<usize>> = vec![None; numbers.len()];
+        let mut by_major: HashMap<u32, Vec<usize>> = HashMap::new();
         for j in 0..numbers.len() {
             let wj = best[j];
-            // (A number counts on from one of the few thousand numbers before it: a bound on the reading's work.)
-            for i in j.saturating_sub(4096)..j {
-                if numbers[i].key < numbers[j].key && numbers[j].key.0[0] - numbers[i].key.0[0] <= 30 {
-                    let score = best[i] + wj;
-                    if score > best[j] + 1e-9 || (score - best[j]).abs() <= 1e-9 && from[j].is_some() {
-                        (best[j], from[j]) = (score, Some(i));
+            let mj = numbers[j].key.0[0];
+            let min_i = j.saturating_sub(4096);
+            for m in mj.saturating_sub(30)..=mj {
+                let Some(bucket) = by_major.get(&m) else { continue };
+                for &i in bucket.iter().rev() {
+                    if i < min_i {
+                        break;
+                    }
+                    if numbers[i].key < numbers[j].key {
+                        let score = best[i] + wj;
+                        if score > best[j] + 1e-9 || (score - best[j]).abs() <= 1e-9 && from[j].is_some() {
+                            (best[j], from[j]) = (score, Some(i));
+                        }
                     }
                 }
             }
+            by_major.entry(mj).or_default().push(j);
         }
         let mut end = None::<usize>;
         for j in 0..numbers.len() {
