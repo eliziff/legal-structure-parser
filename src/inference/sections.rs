@@ -169,11 +169,27 @@ pub(super) fn numeric_label(value: &str, markdown: bool) -> Option<(&str, usize)
         }
         end = after_sep + post_space + digits;
     }
-    end += bytes[end..]
+    let upper = bytes[end..]
         .iter()
         .take(2)
         .take_while(|byte| byte.is_ascii_uppercase())
         .count();
+    end += upper;
+    if upper > 0 {
+        end += bytes[end..]
+            .iter()
+            .take(3)
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+    } else if &value[..end] == "1"
+        && (value[end..].starts_with("er") || value[end..].starts_with("re"))
+        && value[end + 2..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == '.' || c.is_whitespace())
+    {
+        end += 2;
+    }
     let label = &value[..end];
     (!markdown || label.contains(['.', '-', '\u{2010}', '\u{2011}'])).then_some((label, end))
 }
@@ -513,6 +529,26 @@ pub(super) fn expand_descendants<'a>(
     let mut result = Vec::with_capacity(scope.len());
     let mut cursor = 0;
     let mut parents = scope.into_iter().peekable();
+    // Prepend 0.x descendants (e.g. QC "0.1", "0.2") printed before section 1.
+    if let Some(first_parent) = parents.peek() {
+        if section_key(&first_parent.label).next() == Some(1) {
+            let mut pre = Vec::new();
+            let mut pre_counts = HashMap::<&str, usize>::new();
+            for &mark in marks.iter().take_while(|m| m.start < first_parent.start) {
+                if matches!(mark.style, SectionStyle::Dot | SectionStyle::DotTerm)
+                    && mark.label.contains('.')
+                    && section_key(&mark.label).next() == Some(0)
+                {
+                    pre.push(mark);
+                    *pre_counts.entry(mark.label.as_str()).or_default() += 1;
+                }
+            }
+            result.extend(
+                pre.into_iter()
+                    .filter(|v| pre_counts.get(v.label.as_str()) == Some(&1)),
+            );
+        }
+    }
     while let Some(parent) = parents.next() {
         let end = parents.peek().map_or(length, |value| value.start);
         while marks
@@ -533,25 +569,22 @@ pub(super) fn expand_descendants<'a>(
             .peek()
             .and_then(|value| section_key(&value.label).next());
         let mut descendants = Vec::new();
-        let mut counts = HashMap::<&str, usize>::new();
+        let mut seen = HashSet::<&str>::new();
         for &mark in &marks[begin..cursor] {
             let own = section_key(&mark.label).next();
             if matches!(mark.style, SectionStyle::Dot | SectionStyle::DotTerm)
                 && mark.label.contains('.')
                 && (own == root
-                    || own == root.map(|root| root + 1)
-                        && next_root.is_some_and(|next| own < Some(next)))
+                    || (root.is_some()
+                        && own > root
+                        && next_root.is_none_or(|next| own < Some(next))))
+                && seen.insert(mark.label.as_str())
             {
                 descendants.push(mark);
-                *counts.entry(mark.label.as_str()).or_default() += 1;
             }
         }
         result.push(parent);
-        result.extend(
-            descendants
-                .into_iter()
-                .filter(|value| counts.get(value.label.as_str()) == Some(&1)),
-        );
+        result.extend(descendants);
     }
     result
 }
@@ -627,9 +660,10 @@ pub(super) fn scope_winner<'a>(
 ) -> Option<Vec<&'a SectionMark>> {
     let mut leader = ScopeLeader::Open;
     for scope in scopes.into_iter().map(|scope| {
-        if scope.first().is_some_and(|value| {
-            value.style != SectionStyle::DotTerm && section_key(&value.label).count() == 1
-        }) {
+        if scope
+            .first()
+            .is_some_and(|value| section_key(&value.label).count() == 1)
+        {
             expand_descendants(scope, marks, text.utf16_len())
         } else {
             scope
@@ -698,8 +732,8 @@ pub(super) fn statute_winner<'a>(
         false,
     );
     if allow_hyphen {
-        component.extend(section_scopes(marks, &[SectionStyle::Hyphen], true, false));
-        component.extend(section_scopes(marks, &[SectionStyle::Mixed], true, false));
+        component.extend(section_scopes(marks, &[SectionStyle::Hyphen], false, false));
+        component.extend(section_scopes(marks, &[SectionStyle::Mixed], false, false));
     }
     choose_sections(
         scope_winner(component, marks, text),
@@ -890,11 +924,14 @@ pub(super) fn statute_spine_from_lines(
             }
         }
     };
-    match spine(allow_hyphen) {
-        // A statute numbering every section within its part ("1-1", "2-3") has no other spine.
-        result if result.is_empty() && !allow_hyphen => spine(true),
-        result => result,
+    let primary = spine(allow_hyphen);
+    if !allow_hyphen {
+        let hyphen = spine(true);
+        if hyphen.len() > primary.len() {
+            return hyphen;
+        }
     }
+    primary
 }
 
 /// How an instrument sets a section's number at a line's start.
@@ -922,6 +959,9 @@ fn stray_lead(line: &str) -> usize {
 }
 
 fn counted_number(line: &str) -> Option<(&str, NumberForm, Option<&str>, usize)> {
+    if line.as_bytes().first().is_none_or(|b| b.is_ascii_alphabetic() || *b == b'(' || *b == b'"') {
+        return None;
+    }
     let lead = stray_lead(line);
     let value = &line[lead..];
     let found = cached_regex!(NUMBER, r"^(\d{1,3}(?:\.\d{1,3}){0,2}[A-Z]{0,2})(\.?)").captures(value)?;

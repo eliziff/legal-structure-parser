@@ -195,7 +195,7 @@ fn nfkc(value: &str) -> Cow<'_, str> {
 /// A provision's name as a locator and its aliases are compared: a typed section locator's place ("s. 5 (2)" is
 /// "sec5(2)"), else its words spaced and lowercased.
 fn section_alias(raw: &str) -> String {
-    let value = nfkc(raw);
+    let value = nfkc(raw.trim().trim_end_matches('.'));
     match section_locator(&value) {
         Some(SectionLocator::Section(label)) => format!("sec{label}"),
         _ => value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
@@ -398,7 +398,14 @@ impl DocumentQuery {
     fn fallback_section_node(&self, document: &DocumentStructure, locator: &str, scope: Option<(usize, usize)>) -> Option<usize> {
         let bare = match section_locator(locator) {
             Some(SectionLocator::Section(label)) => label,
-            _ => return None,
+            _ => {
+                let s = locator.trim();
+                if s.as_bytes().first().is_some_and(u8::is_ascii_digit) && s.len() <= 16 && !s.contains(char::is_whitespace) {
+                    s.to_owned()
+                } else {
+                    return None;
+                }
+            }
         };
         if bare.contains('(') || !bare.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             return None;
@@ -415,34 +422,98 @@ impl DocumentQuery {
         if !list_hits.is_empty() {
             return list_hits.into_iter().max_by_key(|&idx| document.nodes[idx].range.end.saturating_sub(document.nodes[idx].range.start));
         }
-        // 2. Non-Page/non-Heading node containing a line opening with `<bare>` (or SK spaced hyphen `6 - 4`).
+        // 2. Non-Page node containing a line opening with `<bare>` (or SK Unicode/spaced hyphen `1‑1`/`6 - 4`, or range `4 to 9`).
+        let bare = bare.trim_end_matches('.');
         let spaced = bare.contains('-').then(|| bare.replace('-', " - "));
+        let bare_num: Option<u32> = bare.split('.').next().and_then(|s| s.parse::<u32>().ok());
         let matches_line = |line: &str| -> bool {
-            let trimmed = line.trim_start();
+            let mut trimmed = line.trim_start().trim_start_matches(['*', '#']).trim_start();
+            for pfx in ["Sections ", "Section ", "Articles ", "Article ", "s. ", "ss. "] {
+                if let Some(rest) = trimmed.strip_prefix(pfx) {
+                    trimmed = rest.trim_start();
+                    break;
+                }
+            }
             if trimmed.contains("...") || trimmed.contains(". . .") {
                 return false;
             }
-            let rest = trimmed.strip_prefix(bare.as_str())
-                .or_else(|| spaced.as_deref().and_then(|sp| trimmed.strip_prefix(sp)));
-            let Some(rest) = rest else { return false };
-            let rest = rest.strip_prefix('.').unwrap_or(rest);
-            rest.is_empty()
-                || rest.starts_with('(')
-                || rest.chars().next().is_some_and(char::is_whitespace)
-                    && rest.trim_start().chars().next().is_none_or(|c| c.is_uppercase() || "([\"“«".contains(c))
+            let norm: Cow<'_, str> = if trimmed.contains(['\u{2010}', '\u{2011}', '\u{2013}']) {
+                Cow::Owned(trimmed.replace(['\u{2010}', '\u{2011}', '\u{2013}'], "-"))
+            } else {
+                Cow::Borrowed(trimmed)
+            };
+            let t = norm.as_ref();
+            if let Some(rest) = t.strip_prefix(bare)
+                .or_else(|| spaced.as_deref().and_then(|sp| t.strip_prefix(sp)))
+            {
+                let rest = rest.strip_prefix('.').unwrap_or(rest);
+                if rest.is_empty()
+                    || rest.starts_with(['(', '[', '-', '\u{2014}'])
+                    || rest.chars().next().is_some_and(char::is_whitespace)
+                        && {
+                            let after = rest.trim_start();
+                            after.chars().next().is_none_or(|c| c.is_uppercase() || "([\"“«-\u{2014}".contains(c))
+                                || after.starts_with("repealed")
+                                || after.starts_with("omitted")
+                                || after.starts_with("abrogé")
+                        }
+                {
+                    return true;
+                }
+            }
+            // Match range-consolidated repealed/omitted notes: "4 to 9 repealed...", "7 to 10 NOTE:", "7 à 10", "12-20"
+            if let Some(n) = bare_num {
+                let mut parts = t.split_whitespace();
+                if let Some(first) = parts.next() {
+                    if let Some((a, b)) = first.split_once('-') {
+                        let b_clean = b.trim_end_matches(['.', ':', ',']);
+                        if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b_clean.parse::<u32>()) {
+                            if lo <= n && n <= hi && hi.saturating_sub(lo) <= 2000 {
+                                return true;
+                            }
+                        }
+                    } else if let (Some(sep), Some(b)) = (parts.next(), parts.next()) {
+                        if matches!(sep, "to" | "à" | "and" | "et") {
+                            let b_clean = b.trim_end_matches(['.', ':', ',']);
+                            if let (Ok(lo), Ok(hi)) = (first.parse::<u32>(), b_clean.parse::<u32>()) {
+                                if lo <= n && n <= hi && hi.saturating_sub(lo) <= 2000 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            false
         };
         let mut best: Option<(usize, usize)> = None;
         for (idx, n) in document.nodes.iter().enumerate() {
-            if matches!(n.kind, NodeKind::Page | NodeKind::Heading) || !in_scope(n.range.start) {
+            if n.kind == NodeKind::Page || !in_scope(n.range.start) {
                 continue;
             }
             let len = n.range.end.saturating_sub(n.range.start);
             if len < bare.len() + 2 {
                 continue;
             }
-            let Some(slice) = text.slice_utf16(n.range.start..n.range.end.min(n.range.start + 600)) else { continue };
-            if slice.lines().take(6).any(matches_line) && best.is_none_or(|(_, blen)| len > blen) {
+            let Some(slice) = text.slice_utf16(n.range.start..n.range.end) else { continue };
+            if slice.lines().any(matches_line) && best.is_none_or(|(_, blen)| len > blen) {
                 best = Some((idx, len));
+            }
+        }
+        if best.is_none() {
+            for (idx, n) in document.nodes.iter().enumerate() {
+                if n.kind != NodeKind::Page || !in_scope(n.range.start) {
+                    continue;
+                }
+                let len = n.range.end.saturating_sub(n.range.start);
+                if len < bare.len() + 2 {
+                    continue;
+                }
+                let Some(slice) = text.slice_utf16(n.range.start..n.range.end) else { continue };
+                if slice.lines().any(matches_line) {
+                    best = Some((idx, len));
+                    break;
+                }
             }
         }
         best.map(|(idx, _)| idx)
@@ -688,7 +759,10 @@ impl DocumentQuery {
             return Provisions::NotFound;
         };
         if first == last {
-            return Provisions::Found { order: sections.to_vec(), first, last };
+            let win_start = first.saturating_sub(4);
+            let win_end = (first + 4).min(sections.len() - 1);
+            let rel = first - win_start;
+            return Provisions::Found { order: sections[win_start..=win_end].to_vec(), first: rel, last: rel };
         }
         // A range's provisions are the outermost from its first through its last, each with what it holds.
         let spanned: HashSet<&str> = sections[first..=last].iter().map(|&index| document.nodes[index].id.as_str()).collect();

@@ -93,17 +93,54 @@ pub fn normalize_compact_numbered_section_locator(compact: &str) -> String {
 
 /// A numbered section's label ("33.1(2)", "A-1") where a compact label is one.
 pub fn numbered_section_label(compact: &str) -> Option<String> {
-    static NUMERIC: OnceLock<Regex> = OnceLock::new();
-    static ALPHANUMERIC: OnceLock<Regex> = OnceLock::new();
-    let numeric = NUMERIC.get_or_init(|| {
-        Regex::new(r"^\d{1,8}[A-Za-z]{0,3}(?:[.-]\d{1,8}[A-Za-z]{0,3}){0,3}(?:\([^)]+\))*$")
-            .expect("valid numeric section locator grammar")
-    });
-    let alphanumeric = ALPHANUMERIC.get_or_init(|| {
-        Regex::new(r"^[A-Za-z]{1,3}(?:[.-][0-9A-Za-z]{1,8}){1,3}(?:\([^)]+\))*$")
-            .expect("valid alphanumeric section locator grammar")
-    });
-    (numeric.is_match(compact) || alphanumeric.is_match(compact)).then(|| compact.to_owned())
+    is_numbered_section_label(compact).then(|| compact.to_owned())
+}
+
+fn is_numbered_section_label(compact: &str) -> bool {
+    let mut head = compact;
+    while let Some(stripped) = head.strip_suffix(')') {
+        let Some(open) = stripped.rfind('(') else { return false };
+        if open + 1 == stripped.len() {
+            return false;
+        }
+        head = &stripped[..open];
+    }
+    if head.is_empty() || !head.is_ascii() {
+        return false;
+    }
+    let mut segs = head.split(['.', '-']);
+    let Some(first) = segs.next() else { return false };
+    let is_num_seg = |s: &str| {
+        let b = s.as_bytes();
+        let d = b.iter().take_while(|c| c.is_ascii_digit()).count();
+        (1..=8).contains(&d)
+            && b.len() - d <= 4
+            && b[d..].first().is_none_or(u8::is_ascii_alphabetic)
+            && b[d..].iter().all(u8::is_ascii_alphanumeric)
+    };
+    if is_num_seg(first) {
+        let mut count = 0;
+        for seg in segs {
+            count += 1;
+            if count > 3 || !is_num_seg(seg) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let fb = first.as_bytes();
+    if !(1..=3).contains(&fb.len()) || !fb.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut count = 0;
+    for seg in segs {
+        count += 1;
+        let sb = seg.as_bytes();
+        if count > 3 || !(1..=8).contains(&sb.len()) || !sb.iter().all(u8::is_ascii_alphanumeric) {
+            return false;
+        }
+    }
+    count >= 1
 }
 
 /// A typed locator of a kind with the words it may open on taken off, as the number or label it names is written:
@@ -115,9 +152,16 @@ fn bare(kind: &str, raw: &str) -> String {
     static LINE: OnceLock<Regex> = OnceLock::new();
     static FOOTNOTE: OnceLock<Regex> = OnceLock::new();
     use unicode_normalization::UnicodeNormalization;
-    let value = raw.nfkc().collect::<String>();
+    let value: std::borrow::Cow<'_, str> = if raw.is_ascii() {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(raw.nfkc().collect())
+    };
     let value = value.trim().trim_start_matches('#').trim();
     let value = value.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(value).trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.to_owned();
+    }
     let words = match kind {
         "page" => PAGE.get_or_init(|| Regex::new(r"(?i)^(?:pages?|pp?)\.?[\s:_=-]*").unwrap()),
         "line" => LINE.get_or_init(|| Regex::new(r"(?i)^(?:lines?|ll?)\.?[\s:_=-]*").unwrap()),
@@ -130,6 +174,11 @@ fn bare(kind: &str, raw: &str) -> String {
 /// The number a typed paragraph, page, transcript line or note locator names ("para. 012" is 12); none where it names
 /// no one number.
 pub fn parse_ordinal(kind: &str, raw: &str) -> Option<usize> {
+    let trimmed = raw.trim().trim_start_matches('#').trim();
+    let inner = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(trimmed).trim();
+    if !inner.is_empty() && inner.len() <= 6 && inner.bytes().all(|b| b.is_ascii_digit()) {
+        return inner.parse().ok();
+    }
     let number = bare(kind, raw);
     (!number.is_empty() && number.len() <= 6 && number.bytes().all(|byte| byte.is_ascii_digit())).then(|| number.parse().ok()).flatten()
 }
@@ -210,10 +259,19 @@ impl Provision {
         let (a, b) = (&self.parts[depth - 1][1..self.parts[depth - 1].len() - 1], &next.parts[depth - 1][1..next.parts[depth - 1].len() - 1]);
         let dotted = |value: &str| !value.is_empty() && value.split('.').all(|piece| !piece.is_empty() && piece.bytes().all(|byte| byte.is_ascii_digit()));
         if dotted(a) && dotted(b) {
-            let from = a.split('.').map(|piece| piece.parse::<f64>().unwrap_or(f64::NAN)).collect::<Vec<_>>();
-            let to = b.split('.').map(|piece| piece.parse::<f64>().unwrap_or(f64::NAN)).collect::<Vec<_>>();
-            return b == format!("{a}.1") || to.len() <= from.len() && to[..to.len() - 1] == from[..to.len() - 1]
-                && to[to.len() - 1] == from[to.len() - 1] + 1.0;
+            if b.strip_prefix(a) == Some(".1") {
+                return true;
+            }
+            let from: Option<Vec<u128>> = a.split('.').map(|p| p.parse().ok()).collect();
+            let to: Option<Vec<u128>> = b.split('.').map(|p| p.parse().ok()).collect();
+            return match (from, to) {
+                (Some(from), Some(to)) => {
+                    to.len() <= from.len()
+                        && to[..to.len() - 1] == from[..to.len() - 1]
+                        && from[to.len() - 1].checked_add(1) == Some(to[to.len() - 1])
+                }
+                _ => false,
+            };
         }
         let letter = |value: &str| value.len() == 1 && value.bytes().all(|byte| byte.is_ascii_lowercase());
         letter(a) && letter(b) && b.as_bytes()[0] == a.as_bytes()[0] + 1
@@ -225,7 +283,7 @@ fn provision_span(labels: &[String]) -> Option<String> {
     let parsed = labels.iter().map(|label| Provision::read(label)).collect::<Option<Vec<_>>>()?;
     let mut unique: Vec<Provision> = Vec::new();
     for provision in parsed {
-        if let Some(known) = unique.iter_mut().find(|known| known.text() == provision.text()) { *known = provision; } else { unique.push(provision); }
+        if let Some(known) = unique.iter_mut().find(|known| *known == &provision) { *known = provision; } else { unique.push(provision); }
     }
     let minimal = unique.iter().enumerate().filter(|(at, value)| !unique.iter().enumerate().any(|(other, holder)| other != *at && holder.holds(value)))
         .map(|(_, value)| value.clone()).collect::<Vec<_>>();
@@ -251,12 +309,15 @@ fn provisions(labels: &[String]) -> Option<Vec<String>> {
         let texts = endpoints.iter().map(Provision::text).collect::<Vec<_>>();
         return Some(vec![provision_span(&texts).unwrap_or_else(|| texts.join("\u{2013}"))]);
     }
-    let values = unique.iter().flat_map(|label| ends(label)).map(|end| Provision::read(&end)).collect::<Option<Vec<_>>>()?;
     if unique.iter().any(|label| label.contains(is_dash)) {
+        if unique.iter().any(|label| ends(label).iter().any(|end| Provision::read(&end).is_none())) {
+            return None;
+        }
         let parents = unique.iter().filter(|label| !label.contains(is_dash)).filter_map(|label| Provision::read(label)).collect::<Vec<_>>();
         return Some(unique.iter().filter(|label| !parents.iter().any(|parent| ends(label).iter().all(|end| Provision::read(end).is_some_and(|end| parent.holds(&end)))))
             .flat_map(|label| provisions(std::slice::from_ref(label)).unwrap_or_default()).collect());
     }
+    let values = unique.iter().map(|label| Provision::read(label)).collect::<Option<Vec<_>>>()?;
     let minimal = values.iter().enumerate().filter(|(at, value)| !values.iter().enumerate().any(|(other, holder)| other != *at && holder.holds(value)))
         .map(|(_, value)| value.clone()).collect::<Vec<_>>();
     let mut groups: Vec<(String, Vec<Provision>)> = Vec::new();
