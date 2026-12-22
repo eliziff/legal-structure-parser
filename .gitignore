@@ -3,3 +3,4 @@ __pycache__/
 *.py[cod]
 .venv/
 experiments/amendment-consolidation/Cargo.lock
+AGENTS.md
